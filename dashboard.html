@@ -1,0 +1,2236 @@
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32-S3 Camera · Live View &amp; Face Detection</title>
+  <style>
+    :root {
+      --bg-base: #0d1014;
+      --bg-panel: #141922;
+      --bg-elevated: #1b222e;
+      --bg-input: #0f141c;
+      --border: #232b38;
+      --border-strong: #313c4e;
+      --text-primary: #e6edf3;
+      --text-secondary: #9aa4b2;
+      --text-muted: #687385;
+      --accent-green: #22c55e;
+      --accent-green-dim: rgba(34, 197, 94, 0.14);
+      --accent-amber: #f59e0b;
+      --accent-amber-dim: rgba(245, 158, 11, 0.14);
+      --accent-red: #ef4444;
+      --accent-red-dim: rgba(239, 68, 68, 0.14);
+      --accent-blue: #3b82f6;
+      --accent-blue-dim: rgba(59, 130, 246, 0.15);
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --radius: 8px;
+      --radius-sm: 5px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      height: 100%;
+      background: var(--bg-base);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Top Command Bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 16px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      display: grid;
+      place-items: center;
+      color: var(--accent-green);
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-weight: 600;
+      font-size: 14px;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+
+    .brand-sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .cmd-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex: 1;
+      justify-content: flex-end;
+    }
+
+    .host-field {
+      display: flex;
+      align-items: center;
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      min-width: 220px;
+      max-width: 290px;
+      flex: 1;
+    }
+
+    .host-prefix {
+      padding: 0 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      background: var(--bg-elevated);
+      border-right: 1px solid var(--border);
+      height: 30px;
+      display: flex;
+      align-items: center;
+      user-select: none;
+    }
+
+    .host-field input {
+      width: 100%;
+      height: 30px;
+      padding: 0 10px;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .host-field:focus-within {
+      border-color: var(--accent-blue);
+    }
+
+    button {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      height: 30px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+      white-space: nowrap;
+    }
+
+    button:hover:not(:disabled) {
+      background: #232c3b;
+      border-color: #415068;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: #166534;
+      border-color: #15803d;
+      color: #f0fdf4;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: #15803d;
+      border-color: #22c55e;
+    }
+
+    button.danger {
+      background: rgba(185, 28, 28, 0.2);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+    }
+
+    button.danger:hover:not(:disabled) {
+      background: rgba(185, 28, 28, 0.35);
+      border-color: var(--accent-red);
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-input);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      min-width: 112px;
+      justify-content: center;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .status-pill.live {
+      border-color: rgba(34, 197, 94, 0.35);
+      background: var(--accent-green-dim);
+      color: #86efac;
+    }
+
+    .status-pill.live .status-dot {
+      background: var(--accent-green);
+      box-shadow: 0 0 8px var(--accent-green);
+    }
+
+    .status-pill.connecting {
+      border-color: rgba(245, 158, 11, 0.35);
+      background: var(--accent-amber-dim);
+      color: #fde68a;
+    }
+
+    .status-pill.connecting .status-dot {
+      background: var(--accent-amber);
+    }
+
+    .status-pill.error {
+      border-color: rgba(239, 68, 68, 0.35);
+      background: var(--accent-red-dim);
+      color: #fca5a5;
+    }
+
+    .status-pill.error .status-dot {
+      background: var(--accent-red);
+    }
+
+    /* Main Workspace Grid */
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 320px;
+      min-height: 0;
+    }
+
+    .monitor-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      padding: 14px 16px;
+      gap: 12px;
+    }
+
+    /* Video Stage */
+    .stage {
+      position: relative;
+      width: 100%;
+      height: clamp(320px, 62vh, 720px);
+      background: #07090c;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .stage:fullscreen {
+      height: 100vh;
+      border-radius: 0;
+      border: none;
+    }
+
+    #streamImg {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: none;
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+
+    #streamImg.visible {
+      display: block;
+    }
+
+    #overlayCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    .stage-hud {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      pointer-events: none;
+      gap: 8px;
+    }
+
+    .hud-tag {
+      background: rgba(13, 16, 20, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      backdrop-filter: blur(4px);
+      padding: 4px 8px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .hud-tag strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .stage-empty {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      text-align: center;
+      padding: 24px;
+      color: var(--text-muted);
+      max-width: 420px;
+    }
+
+    .stage-empty svg {
+      opacity: 0.45;
+      margin-bottom: 4px;
+    }
+
+    .stage-empty h2 {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .stage-empty p {
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .alert-banner {
+      display: none;
+      padding: 8px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      background: var(--accent-red-dim);
+      color: #fecaca;
+      font-size: 12px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .alert-banner.visible {
+      display: flex;
+    }
+
+    /* Telemetry Strip */
+    .telemetry-bar {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(84px, 1fr)) minmax(140px, 1.3fr);
+      gap: 8px;
+    }
+
+    .metric {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      min-width: 0;
+    }
+
+    .metric-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      margin-bottom: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .metric-value {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .metric-value.green {
+      color: var(--accent-green);
+    }
+
+    .metric-spark {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+    }
+
+    #latencySpark {
+      width: 100%;
+      height: 24px;
+      display: block;
+    }
+
+    /* Snapshot Filmstrip */
+    .snapshots-box {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-secondary);
+    }
+
+    .filmstrip {
+      display: flex;
+      gap: 10px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+      min-height: 76px;
+      align-items: center;
+    }
+
+    .filmstrip-empty {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .snap-item {
+      position: relative;
+      flex: 0 0 120px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+
+    .snap-item img {
+      width: 120px;
+      height: 82px;
+      object-fit: cover;
+      display: block;
+    }
+
+    .snap-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 6px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-secondary);
+      border-top: 1px solid var(--border);
+    }
+
+    .snap-dl {
+      color: var(--accent-blue);
+      text-decoration: none;
+      cursor: pointer;
+      background: none;
+      border: none;
+      height: auto;
+      padding: 0;
+      font-family: var(--font-mono);
+      font-size: 10px;
+    }
+
+    .snap-dl:hover {
+      text-decoration: underline;
+    }
+
+    /* Right Control Rail */
+    .control-rail {
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      overflow-y: auto;
+    }
+
+    .rail-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .rail-section:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+
+    .control-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 28px;
+    }
+
+    .control-col {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .control-label {
+      color: var(--text-secondary);
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .control-val {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    select {
+      background: var(--bg-input);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      height: 28px;
+      padding: 0 8px;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      outline: none;
+      min-width: 148px;
+    }
+
+    select:focus {
+      border-color: var(--accent-blue);
+    }
+
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 5px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: 99px;
+      outline: none;
+      cursor: pointer;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--text-primary);
+      border: 2px solid var(--bg-base);
+      box-shadow: 0 0 0 1px var(--border-strong);
+      cursor: pointer;
+    }
+
+    input[type="range"]:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    /* Switch */
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 36px;
+      height: 20px;
+      flex-shrink: 0;
+    }
+
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .slider {
+      position: absolute;
+      inset: 0;
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 99px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      left: 2px;
+      top: 2px;
+      border-radius: 50%;
+      background: var(--text-secondary);
+      transition: transform 0.15s ease, background 0.15s ease;
+    }
+
+    .switch input:checked+.slider {
+      background: var(--accent-green-dim);
+      border-color: var(--accent-green);
+    }
+
+    .switch input:checked+.slider::before {
+      transform: translateX(16px);
+      background: var(--accent-green);
+    }
+
+    /* Faces list */
+    .faces-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .face-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 8px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .face-score {
+      color: var(--accent-green);
+      font-weight: 600;
+    }
+
+    .face-score.unknown {
+      color: var(--accent-amber);
+    }
+
+    .face-score.toofar {
+      color: #60a5fa;
+    }
+
+    .face-score.lowconf {
+      color: #38bdf8;
+    }
+
+    .events-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+
+    .event-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 8px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .face-box {
+      color: var(--text-muted);
+    }
+
+    .enroll-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .enroll-row input[type="text"] {
+      flex: 1;
+      min-width: 0;
+      height: 30px;
+      padding: 0 9px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      outline: none;
+    }
+
+    .enroll-row input[type="text"]:focus {
+      border-color: var(--accent-blue);
+    }
+
+    .enroll-msg {
+      min-height: 16px;
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .enroll-msg.ok {
+      color: var(--accent-green);
+    }
+
+    .enroll-msg.err {
+      color: var(--accent-red);
+    }
+
+    .enrolled-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 8px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+    }
+
+    .enrolled-name {
+      color: var(--text-primary);
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .enrolled-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .badge-samples {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-secondary);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 99px;
+    }
+
+    .btn-xs {
+      height: 22px;
+      padding: 0 7px;
+      font-size: 11px;
+    }
+
+    .shortcuts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    kbd {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      color: var(--text-secondary);
+    }
+
+    @media (max-width: 980px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+
+      .control-rail {
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+
+      .telemetry-bar {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+
+      .metric-spark {
+        grid-column: span 3;
+      }
+    }
+
+    @media (max-width: 560px) {
+      .telemetry-bar {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .metric-spark {
+        grid-column: span 2;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+            <circle cx="12" cy="13" r="4" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">ESP32-S3 Face Monitor</div>
+          <div class="brand-sub" id="endpointSub">OV3660 ROI · Every-Frame ESPDet 416 + MFN</div>
+        </div>
+      </div>
+
+      <div class="cmd-group">
+        <div class="host-field">
+          <span class="host-prefix">http://</span>
+          <input id="hostInput" type="text" placeholder="192.168.1.100" autocomplete="off" spellcheck="false" />
+        </div>
+        <button id="connectBtn" class="primary">Connect</button>
+        <button id="stopBtn" class="danger" disabled>Disconnect</button>
+        <button id="captureBtn" disabled>Capture</button>
+        <button id="fullscreenBtn">Fullscreen</button>
+        <div id="statusPill" class="status-pill">
+          <span class="status-dot"></span>
+          <span id="statusText">Disconnected</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="monitor-col">
+        <div id="alertBanner" class="alert-banner">
+          <span id="alertText"></span>
+          <button id="retryBtn">Retry</button>
+        </div>
+
+        <div class="stage" id="stage">
+          <img id="streamImg" alt="ESP32-S3 Live Camera Stream" crossorigin="anonymous" />
+          <canvas id="overlayCanvas"></canvas>
+
+          <div class="stage-hud">
+            <div class="hud-tag" id="hudLeft">STREAM <strong>IDLE</strong></div>
+            <div class="hud-tag" id="hudRight">OVERLAY <strong>ON</strong></div>
+          </div>
+
+          <div class="stage-empty" id="stageEmpty">
+            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"
+              stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+              <circle cx="12" cy="13" r="3" />
+            </svg>
+            <h2>Chưa kết nối tới ESP32-S3 Camera</h2>
+            <p>Nhập IP hiển thị trên Serial Monitor (ví dụ <code>172.20.10.6</code>) rồi bấm <strong>Connect</strong> để
+              xem Liveview, chỉnh OV3660 Hardware Crop (2–3 m) và theo dõi phát hiện/nhận diện từng frame.</p>
+          </div>
+        </div>
+
+        <div class="telemetry-bar">
+          <div class="metric">
+            <div class="metric-label">Faces</div>
+            <div class="metric-value green" id="mFaces">0</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Preview</div>
+            <div class="metric-value" id="mFps">HEADLESS</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Model</div>
+            <div class="metric-value" id="mModel">--</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Infer Latency</div>
+            <div class="metric-value" id="mLatency">-- ms</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Poll Rate</div>
+            <div class="metric-value" id="mPollHz">0.0 Hz</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Frame Size</div>
+            <div class="metric-value" id="mFrame">--</div>
+          </div>
+          <div class="metric-spark">
+            <div class="metric-label" style="display:flex;justify-content:space-between;">
+              <span>Latency History</span>
+              <span id="sparkRange">--</span>
+            </div>
+            <canvas id="latencySpark"></canvas>
+          </div>
+        </div>
+
+        <div class="snapshots-box">
+          <div class="section-head">
+            <span class="section-title">Captured Snapshots (/capture)</span>
+            <button id="clearSnapsBtn" style="height:24px;padding:0 8px;font-size:11px;">Clear</button>
+          </div>
+          <div class="filmstrip" id="filmstrip">
+            <span class="filmstrip-empty">Bấm Capture (hoặc phím C) để chụp ảnh có vẽ khung trực tiếp từ ESP32.</span>
+          </div>
+        </div>
+      </section>
+
+      <aside class="control-rail">
+        <div class="rail-section">
+          <div class="section-title">Detection</div>
+
+          <div class="control-row">
+            <span class="control-label">Enable Detection</span>
+            <label class="switch">
+              <input type="checkbox" id="ctrlFaceDetect" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">Show Box Overlay</span>
+            <label class="switch">
+              <input type="checkbox" id="ctrlOverlay" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="control-col">
+            <div class="control-label">
+              <span>Detect Sensitivity</span>
+              <span class="control-val" id="valDetThr">40%</span>
+            </div>
+            <input type="range" id="ctrlDetThr" min="10" max="90" step="1" value="40" />
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">Snapshot Preview</span>
+            <select id="ctrlSnapPreview">
+              <option value="0">Off (Headless)</option>
+              <option value="live" selected>Live :81 (Fast MJPEG)</option>
+              <option value="1000">1 FPS (Aiming)</option>
+              <option value="500">2 FPS (Aiming)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <div class="section-title">OV3660 Hardware Crop (2–3 m)</div>
+
+          <div class="control-row">
+            <span class="control-label">ROI Zoom</span>
+            <select id="ctrlRoiZoom">
+              <option value="1">1× Full (0.5–1.2m)</option>
+              <option value="2">2× Crop (1.2–2.2m)</option>
+              <option value="3" selected>3.2× Crop (1.8–3.0m)</option>
+              <option value="4">4.3× Crop (2.5–3.5m)</option>
+            </select>
+          </div>
+
+          <div class="control-col">
+            <div class="control-label">
+              <span>ROI Pan (Left ↔ Right)</span>
+              <span class="control-val" id="valRoiPan">0</span>
+            </div>
+            <input type="range" id="ctrlRoiPan" min="-100" max="100" step="5" value="0" />
+          </div>
+
+          <div class="control-col">
+            <div class="control-label">
+              <span>ROI Tilt (Top ↕ Bottom)</span>
+              <span class="control-val" id="valRoiTilt">0</span>
+            </div>
+            <input type="range" id="ctrlRoiTilt" min="-100" max="100" step="5" value="0" />
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <div class="section-title">Face Recognition (SPIFFS)</div>
+
+          <div class="control-row">
+            <span class="control-label">Enable Recognition</span>
+            <label class="switch">
+              <input type="checkbox" id="ctrlRecEnable" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="control-col">
+            <div class="control-label">
+              <span>Similarity Threshold</span>
+              <span class="control-val" id="valRecThr">55%</span>
+            </div>
+            <input type="range" id="ctrlRecThr" min="35" max="85" step="1" value="55" />
+          </div>
+
+          <div class="enroll-row">
+            <input id="enrollNameInput" type="text" maxlength="28" placeholder="Tên (vd: Toan)" autocomplete="off" />
+            <button id="enrollBtn" class="primary">Enroll</button>
+          </div>
+          <div class="enroll-msg" id="enrollMsg">Đứng thẳng mặt vào cam rồi bấm Enroll (3–5 mẫu/người).</div>
+
+          <div class="section-head" style="margin:2px 0 0;">
+            <span class="section-title" id="enrolledCount">Enrolled (0)</span>
+            <button id="clearEnrolledBtn" class="btn-xs danger">Clear All</button>
+          </div>
+          <div class="faces-list" id="enrolledList">
+            <div class="enrolled-row"><span class="face-box">Chưa có khuôn mặt nào</span></div>
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <div class="section-head" style="margin-bottom:2px;">
+            <span class="section-title">Recognition Events</span>
+            <span style="display:flex;align-items:center;gap:6px;">
+              <span class="control-val" id="eventsSeq">#0</span>
+              <button id="clearEventsBtn" class="btn-xs">Clear</button>
+            </span>
+          </div>
+          <div class="events-list" id="eventsList">
+            <div class="event-row"><span class="face-box">Waiting for faces...</span></div>
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <div class="section-title">Camera Sensor</div>
+
+          <div class="control-col">
+            <div class="control-label">
+              <span>Brightness</span>
+              <span class="control-val" id="valBrightness">0</span>
+            </div>
+            <input type="range" id="ctrlBrightness" min="-2" max="2" step="1" value="0" />
+          </div>
+
+          <div class="control-col">
+            <div class="control-label">
+              <span>Contrast</span>
+              <span class="control-val" id="valContrast">0</span>
+            </div>
+            <input type="range" id="ctrlContrast" min="-2" max="2" step="1" value="0" />
+          </div>
+
+          <div class="control-col">
+            <div class="control-label">
+              <span>Saturation</span>
+              <span class="control-val" id="valSaturation">0</span>
+            </div>
+            <input type="range" id="ctrlSaturation" min="-2" max="2" step="1" value="0" />
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">V-Flip</span>
+            <label class="switch">
+              <input type="checkbox" id="ctrlVflip" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">H-Mirror</span>
+            <label class="switch">
+              <input type="checkbox" id="ctrlHmirror" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="control-col" id="ledGroup">
+            <div class="control-label">
+              <span>LED Flash</span>
+              <span class="control-val" id="valLed">0</span>
+            </div>
+            <input type="range" id="ctrlLed" min="0" max="255" step="5" value="0" />
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <div class="section-head" style="margin-bottom:2px;">
+            <span class="section-title">Detected Faces</span>
+            <span class="control-val" id="facesMeta">0 active</span>
+          </div>
+          <div class="faces-list" id="facesList">
+            <div class="face-row"><span class="face-box">No faces in frame</span></div>
+          </div>
+        </div>
+
+        <div class="shortcuts">
+          <span><kbd>Space</kbd> Start/Stop</span>
+          <span><kbd>C</kbd> Capture</span>
+          <span><kbd>O</kbd> Overlay</span>
+          <span><kbd>F</kbd> Fullscreen</span>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+    (() => {
+      const STORAGE_KEY = "esp32cam_host";
+      const MAX_SNAPS = 8;
+      const MAX_HISTORY = 40;
+
+      const el = {
+        hostInput: document.getElementById("hostInput"),
+        endpointSub: document.getElementById("endpointSub"),
+        connectBtn: document.getElementById("connectBtn"),
+        stopBtn: document.getElementById("stopBtn"),
+        captureBtn: document.getElementById("captureBtn"),
+        fullscreenBtn: document.getElementById("fullscreenBtn"),
+        statusPill: document.getElementById("statusPill"),
+        statusText: document.getElementById("statusText"),
+        alertBanner: document.getElementById("alertBanner"),
+        alertText: document.getElementById("alertText"),
+        retryBtn: document.getElementById("retryBtn"),
+        stage: document.getElementById("stage"),
+        streamImg: document.getElementById("streamImg"),
+        overlayCanvas: document.getElementById("overlayCanvas"),
+        stageEmpty: document.getElementById("stageEmpty"),
+        hudLeft: document.getElementById("hudLeft"),
+        hudRight: document.getElementById("hudRight"),
+        mFaces: document.getElementById("mFaces"),
+        mFps: document.getElementById("mFps"),
+        mModel: document.getElementById("mModel"),
+        mLatency: document.getElementById("mLatency"),
+        mPollHz: document.getElementById("mPollHz"),
+        mFrame: document.getElementById("mFrame"),
+        sparkRange: document.getElementById("sparkRange"),
+        latencySpark: document.getElementById("latencySpark"),
+        filmstrip: document.getElementById("filmstrip"),
+        clearSnapsBtn: document.getElementById("clearSnapsBtn"),
+        ctrlFaceDetect: document.getElementById("ctrlFaceDetect"),
+        ctrlOverlay: document.getElementById("ctrlOverlay"),
+        ctrlDetThr: document.getElementById("ctrlDetThr"),
+        valDetThr: document.getElementById("valDetThr"),
+        ctrlSnapPreview: document.getElementById("ctrlSnapPreview"),
+        ctrlRoiZoom: document.getElementById("ctrlRoiZoom"),
+        ctrlRoiPan: document.getElementById("ctrlRoiPan"),
+        valRoiPan: document.getElementById("valRoiPan"),
+        ctrlRoiTilt: document.getElementById("ctrlRoiTilt"),
+        valRoiTilt: document.getElementById("valRoiTilt"),
+        ctrlRecEnable: document.getElementById("ctrlRecEnable"),
+        ctrlRecThr: document.getElementById("ctrlRecThr"),
+        valRecThr: document.getElementById("valRecThr"),
+        enrollNameInput: document.getElementById("enrollNameInput"),
+        enrollBtn: document.getElementById("enrollBtn"),
+        enrollMsg: document.getElementById("enrollMsg"),
+        enrolledCount: document.getElementById("enrolledCount"),
+        clearEnrolledBtn: document.getElementById("clearEnrolledBtn"),
+        enrolledList: document.getElementById("enrolledList"),
+        eventsSeq: document.getElementById("eventsSeq"),
+        clearEventsBtn: document.getElementById("clearEventsBtn"),
+        eventsList: document.getElementById("eventsList"),
+        ctrlBrightness: document.getElementById("ctrlBrightness"),
+        valBrightness: document.getElementById("valBrightness"),
+        ctrlContrast: document.getElementById("ctrlContrast"),
+        valContrast: document.getElementById("valContrast"),
+        ctrlSaturation: document.getElementById("ctrlSaturation"),
+        valSaturation: document.getElementById("valSaturation"),
+        ctrlVflip: document.getElementById("ctrlVflip"),
+        ctrlHmirror: document.getElementById("ctrlHmirror"),
+        ledGroup: document.getElementById("ledGroup"),
+        ctrlLed: document.getElementById("ctrlLed"),
+        valLed: document.getElementById("valLed"),
+        facesMeta: document.getElementById("facesMeta"),
+        facesList: document.getElementById("facesList"),
+      };
+
+      const state = {
+        running: false,
+        baseHttp: "",
+        streamUrl: "",
+        liveStreamActive: false,
+        streamReconnectTimer: null,
+        streamInitTimer: null,
+        streamHasFrame: false,
+        showOverlay: true,
+        pollTimer: null,
+        eventTimer: null,
+        snapPreviewTimer: null,
+        inFlight: false,
+        eventsInFlight: false,
+        snapInFlight: false,
+        lastFaceData: null,
+        pollTimestamps: [],
+        latencyHistory: [],
+        snapshots: [],
+        controlTimers: new Map(),
+        activeObjectUrl: null,
+      };
+
+      function parseHost(raw) {
+        let s = (raw || "").trim();
+        if (!s) return null;
+        if (!/^https?:\/\//i.test(s)) {
+          s = "http://" + s;
+        }
+        try {
+          const u = new URL(s);
+          const httpPort = u.port ? Number(u.port) : (u.protocol === "https:" ? 443 : 80);
+          const streamPort = httpPort + 1;
+          const baseHttp = `${u.protocol}//${u.hostname}${u.port ? ":" + u.port : ""}`;
+          const streamUrl = `${u.protocol}//${u.hostname}:${streamPort}/stream`;
+          return { hostOnly: u.host, baseHttp, streamUrl };
+        } catch {
+          return null;
+        }
+      }
+
+      function setStatus(mode, text) {
+        el.statusPill.className = "status-pill" + (mode ? " " + mode : "");
+        el.statusText.textContent = text;
+      }
+
+      function showAlert(msg) {
+        if (!msg) {
+          el.alertBanner.classList.remove("visible");
+          el.alertText.textContent = "";
+          return;
+        }
+        el.alertText.textContent = msg;
+        el.alertBanner.classList.add("visible");
+      }
+
+      function getRenderedImageRect(img, fallbackW, fallbackH) {
+        const boxW = el.stage.clientWidth;
+        const boxH = el.stage.clientHeight;
+        const natW = img.naturalWidth || fallbackW || 320;
+        const natH = img.naturalHeight || fallbackH || 240;
+        if (!boxW || !boxH || !natW || !natH) {
+          return { x: 0, y: 0, w: boxW, h: boxH, natW, natH };
+        }
+        const scale = Math.min(boxW / natW, boxH / natH);
+        const w = natW * scale;
+        const h = natH * scale;
+        const x = (boxW - w) / 2;
+        const y = (boxH - h) / 2;
+        return { x, y, w, h, natW, natH };
+      }
+
+      function drawOverlay() {
+        const canvas = el.overlayCanvas;
+        const w = el.stage.clientWidth;
+        const h = el.stage.clientHeight;
+        const dpr = window.devicePixelRatio || 1;
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+
+        if (!state.running || !state.showOverlay || !state.lastFaceData) {
+          return;
+        }
+
+        const data = state.lastFaceData;
+        if (!data.enabled || !Array.isArray(data.faces) || data.faces.length === 0) {
+          return;
+        }
+
+        const srcW = data.width || el.streamImg.naturalWidth || 320;
+        const srcH = data.height || el.streamImg.naturalHeight || 240;
+        const rect = getRenderedImageRect(el.streamImg, srcW, srcH);
+        const sx = rect.w / srcW;
+        const sy = rect.h / srcH;
+
+        ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+        ctx.textBaseline = "middle";
+
+        data.faces.forEach((face, idx) => {
+          if (!Array.isArray(face.box) || face.box.length < 4) return;
+          const x1 = rect.x + face.box[0] * sx;
+          const y1 = rect.y + face.box[1] * sy;
+          const x2 = rect.x + face.box[2] * sx;
+          const y2 = rect.y + face.box[3] * sy;
+          const bw = x2 - x1;
+          const bh = y2 - y1;
+          if (bw <= 1 || bh <= 1) return;
+
+          const status = face.status || "det_only";
+          let boxFill = "rgba(34, 197, 94, 0.08)";
+          let boxStroke = "rgba(34, 197, 94, 0.85)";
+          let bracketStroke = "#4ade80";
+          let pillBg = "rgba(20, 83, 45, 0.92)";
+          let pillBorder = "#22c55e";
+          let pillText = "#f0fdf4";
+          let label = "";
+
+          if (status === "matched" && face.name) {
+            const simPct = Math.round((face.sim || 0) * 100);
+            label = `${face.name} · ${simPct}%${face.confirmed ? " ✓" : ""}`;
+          } else if (status === "unknown") {
+            const simPct = Math.round((face.sim || 0) * 100);
+            label = simPct > 0 ? `Unknown · ${simPct}%` : "Unknown";
+            boxFill = "rgba(245, 158, 11, 0.09)";
+            boxStroke = "rgba(245, 158, 11, 0.85)";
+            bracketStroke = "#fbbf24";
+            pillBg = "rgba(120, 53, 15, 0.92)";
+            pillBorder = "#f59e0b";
+            pillText = "#fef3c7";
+          } else if (status === "too_far" || status === "no_landmarks") {
+            const detPct = Math.round((face.score || 0) * 100);
+            label = `Too far · ${detPct}%`;
+            boxFill = "rgba(96, 165, 250, 0.08)";
+            boxStroke = "rgba(96, 165, 250, 0.8)";
+            bracketStroke = "#93c5fd";
+            pillBg = "rgba(30, 58, 138, 0.90)";
+            pillBorder = "#60a5fa";
+            pillText = "#eff6ff";
+          } else if (status === "low_conf") {
+            const detPct = Math.round((face.score || 0) * 100);
+            label = `Wait conf · ${detPct}%`;
+            boxFill = "rgba(56, 189, 248, 0.07)";
+            boxStroke = "rgba(56, 189, 248, 0.75)";
+            bracketStroke = "#38bdf8";
+            pillBg = "rgba(12, 74, 110, 0.90)";
+            pillBorder = "#38bdf8";
+            pillText = "#e0f2fe";
+          } else {
+            const pct = Math.round((face.score || 0) * 100);
+            label = `#${idx + 1} · ${pct}%`;
+          }
+
+          // Subtle box fill + crisp border
+          ctx.fillStyle = boxFill;
+          ctx.fillRect(x1, y1, bw, bh);
+
+          ctx.strokeStyle = boxStroke;
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(x1, y1, bw, bh);
+
+          // Corner brackets
+          const c = Math.max(8, Math.min(18, bw * 0.2, bh * 0.2));
+          ctx.strokeStyle = bracketStroke;
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.moveTo(x1, y1 + c); ctx.lineTo(x1, y1); ctx.lineTo(x1 + c, y1);
+          ctx.moveTo(x2 - c, y1); ctx.lineTo(x2, y1); ctx.lineTo(x2, y1 + c);
+          ctx.moveTo(x1, y2 - c); ctx.lineTo(x1, y2); ctx.lineTo(x1 + c, y2);
+          ctx.moveTo(x2 - c, y2); ctx.lineTo(x2, y2); ctx.lineTo(x2, y2 - c);
+          ctx.stroke();
+
+          // Score / Identity pill
+          const textW = ctx.measureText(label).width;
+          const pillW = textW + 12;
+          const pillH = 18;
+          const pillX = Math.max(0, Math.min(w - pillW, x1));
+          const pillY = y1 >= pillH + 4 ? y1 - pillH - 3 : y1 + 3;
+
+          ctx.fillStyle = pillBg;
+          ctx.fillRect(pillX, pillY, pillW, pillH);
+          ctx.strokeStyle = pillBorder;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(pillX, pillY, pillW, pillH);
+          ctx.fillStyle = pillText;
+          ctx.fillText(label, pillX + 6, pillY + pillH / 2);
+
+          // Keypoints if present
+          if (Array.isArray(face.keypoints)) {
+            ctx.fillStyle = "#f59e0b";
+            for (let k = 0; k + 1 < face.keypoints.length; k += 2) {
+              const kx = rect.x + face.keypoints[k] * sx;
+              const ky = rect.y + face.keypoints[k + 1] * sy;
+              ctx.beginPath();
+              ctx.arc(kx, ky, 2.5, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        });
+      }
+
+      function drawSparkline() {
+        const canvas = el.latencySpark;
+        const w = canvas.clientWidth || 160;
+        const h = canvas.clientHeight || 24;
+        const dpr = window.devicePixelRatio || 1;
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+
+        const hist = state.latencyHistory;
+        if (hist.length < 2) {
+          el.sparkRange.textContent = "--";
+          return;
+        }
+
+        const vals = hist.map((p) => p.ms);
+        const minV = Math.min(...vals);
+        const maxV = Math.max(...vals, minV + 10);
+        el.sparkRange.textContent = `${minV}–${maxV}ms`;
+
+        ctx.strokeStyle = "#3b82f6";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        hist.forEach((p, idx) => {
+          const x = (idx / (MAX_HISTORY - 1)) * (w - 4) + 2;
+          const norm = (p.ms - minV) / (maxV - minV);
+          const y = h - 3 - norm * (h - 6);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        // Highlight frames where face was detected
+        hist.forEach((p, idx) => {
+          if (!p.hasFace) return;
+          const x = (idx / (MAX_HISTORY - 1)) * (w - 4) + 2;
+          const norm = (p.ms - minV) / (maxV - minV);
+          const y = h - 3 - norm * (h - 6);
+          ctx.fillStyle = "#22c55e";
+          ctx.beginPath();
+          ctx.arc(x, y, 2, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      }
+
+      function updateHudLeft() {
+        if (!state.running) {
+          el.hudLeft.innerHTML = "HEADLESS <strong>IDLE</strong>";
+          return;
+        }
+        const data = state.lastFaceData;
+        const w = (data && data.width) || el.streamImg.naturalWidth || 320;
+        const h = (data && data.height) || el.streamImg.naturalHeight || 240;
+        const resLabel = `${w}x${h}`;
+        const rawMode = el.ctrlSnapPreview.value;
+        let previewLabel = "HEADLESS";
+        if (rawMode === "live") {
+          previewLabel = "LIVE :81";
+        } else {
+          const snapMs = Number(rawMode) || 0;
+          if (snapMs > 0) {
+            previewLabel = `${(1000 / snapMs).toFixed(0)} FPS AIM`;
+          }
+        }
+        const detEnabled = data ? Boolean(data.enabled) : el.ctrlFaceDetect.checked;
+        const modeLabel = data && data.mode ? ` · <strong>${escapeHtml(String(data.mode).toUpperCase())}</strong>` : "";
+        el.mFps.textContent = previewLabel;
+        el.hudLeft.innerHTML = `JPEG-ROI <strong>${resLabel}</strong> · <strong>${previewLabel}</strong>${modeLabel} · DET <strong>${detEnabled ? "ON" : "OFF"}</strong>`;
+      }
+
+      async function refreshStageCapture() {
+        if (!state.running || !state.baseHttp || state.snapInFlight || state.liveStreamActive) return;
+        state.snapInFlight = true;
+        try {
+          const res = await fetchWithTimeout(`${state.baseHttp}/capture?t=${Date.now()}`, 3500);
+          if (!res.ok) return;
+          const blob = await res.blob();
+          const nextUrl = URL.createObjectURL(blob);
+          if (state.activeObjectUrl) {
+            URL.revokeObjectURL(state.activeObjectUrl);
+          }
+          state.activeObjectUrl = nextUrl;
+          el.streamImg.src = nextUrl;
+          el.streamImg.classList.add("visible");
+          el.stageEmpty.style.display = "none";
+          setStatus("live", "Connected");
+          showAlert("");
+        } catch {
+          // Ignore transient capture error while calibrating
+        } finally {
+          state.snapInFlight = false;
+        }
+      }
+
+      function updateTelemetry(data) {
+        const faces = Array.isArray(data.faces) ? data.faces : [];
+        const count = data.count ?? faces.length;
+        el.mFaces.textContent = String(count);
+        el.mFaces.className = "metric-value" + (count > 0 ? " green" : "");
+        if (data.model) el.mModel.textContent = data.model;
+        el.mLatency.textContent = data.latency_ms != null ? `${data.latency_ms} ms` : "-- ms";
+
+        const w = data.width || el.streamImg.naturalWidth || 0;
+        const h = data.height || el.streamImg.naturalHeight || 0;
+        el.mFrame.textContent = w && h ? `${w}x${h}` : "--";
+
+        const now = performance.now();
+        state.pollTimestamps.push(now);
+        while (state.pollTimestamps.length > 0 && now - state.pollTimestamps[0] > 3000) {
+          state.pollTimestamps.shift();
+        }
+        if (state.pollTimestamps.length >= 2) {
+          const spanSec = (now - state.pollTimestamps[0]) / 1000;
+          const hz = (state.pollTimestamps.length - 1) / Math.max(0.1, spanSec);
+          el.mPollHz.textContent = `${hz.toFixed(1)} Hz`;
+        }
+
+        if (typeof data.latency_ms === "number") {
+          state.latencyHistory.push({ ms: data.latency_ms, hasFace: count > 0 });
+          if (state.latencyHistory.length > MAX_HISTORY) {
+            state.latencyHistory.shift();
+          }
+          drawSparkline();
+        }
+
+        updateHudLeft();
+
+        el.facesMeta.textContent = `${count} active`;
+        if (faces.length === 0) {
+          el.facesList.innerHTML = `<div class="face-row"><span class="face-box">${data.enabled ? "No faces in frame" : "Detection paused"}</span></div>`;
+        } else {
+          el.facesList.innerHTML = faces.map((f, i) => {
+            const b = Array.isArray(f.box) ? f.box.join(", ") : "";
+            const st = f.status || "det_only";
+            let cls = "face-score";
+            let text = "";
+            if (st === "matched" && f.name) {
+              const simPct = Math.round((f.sim || 0) * 100);
+              text = `${escapeHtml(f.name)} · ${simPct}%${f.confirmed ? " ✓" : ""}`;
+            } else if (st === "unknown") {
+              cls = "face-score unknown";
+              const simPct = Math.round((f.sim || 0) * 100);
+              text = simPct > 0 ? `Unknown · ${simPct}%` : "Unknown";
+            } else if (st === "too_far" || st === "no_landmarks") {
+              cls = "face-score toofar";
+              text = `Too far · ${Math.round((f.score || 0) * 100)}%`;
+            } else if (st === "low_conf") {
+              cls = "face-score lowconf";
+              text = `Wait conf · ${Math.round((f.score || 0) * 100)}%`;
+            } else {
+              text = `Face #${i + 1} · ${Math.round((f.score || 0) * 100)}%`;
+            }
+            return `<div class="face-row"><span class="${cls}">${text}</span><span class="face-box">[${b}]</span></div>`;
+          }).join("");
+        }
+      }
+
+      function escapeHtml(str) {
+        return String(str || "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function setEnrollMsg(msg, type = "") {
+        el.enrollMsg.className = "enroll-msg" + (type ? " " + type : "");
+        el.enrollMsg.textContent = msg;
+      }
+
+      async function refreshEnrolledList() {
+        if (!state.baseHttp) return;
+        try {
+          const res = await fetchWithTimeout(`${state.baseHttp}/face/list?t=${Date.now()}`, 2500);
+          if (!res.ok) return;
+          const data = await res.json();
+          const persons = Array.isArray(data.persons) ? data.persons : [];
+          const maxSamples = data.max_samples_per_person || 5;
+          el.enrolledCount.textContent = `Enrolled (${persons.length})`;
+          if (persons.length === 0) {
+            el.enrolledList.innerHTML = `<div class="enrolled-row"><span class="face-box">Chưa có khuôn mặt nào</span></div>`;
+            return;
+          }
+          el.enrolledList.innerHTML = persons.map((p) => `
+            <div class="enrolled-row">
+              <span class="enrolled-name">${escapeHtml(p.name)}</span>
+              <span class="enrolled-actions">
+                <span class="badge-samples">${p.samples}/${maxSamples}</span>
+                <button class="btn-xs danger" data-del-name="${escapeHtml(p.name)}" title="Xóa">×</button>
+              </span>
+            </div>
+          `).join("");
+        } catch {
+          // Ignore transient refresh failure
+        }
+      }
+
+      async function enrollCurrentFace() {
+        if (!state.baseHttp) {
+          setEnrollMsg("Hãy kết nối tới ESP32 trước.", "err");
+          return;
+        }
+        const name = el.enrollNameInput.value.trim();
+        if (!name) {
+          setEnrollMsg("Nhập tên trước khi Enroll.", "err");
+          el.enrollNameInput.focus();
+          return;
+        }
+        el.enrollBtn.disabled = true;
+        setEnrollMsg(`Đang trích xuất đặc trưng cho "${name}"...`);
+        try {
+          const res = await fetchWithTimeout(
+            `${state.baseHttp}/face/enroll?name=${encodeURIComponent(name)}`,
+            4500
+          );
+          const data = await res.json();
+          if (data.ok) {
+            setEnrollMsg(`Đã lưu ${data.name} (${data.samples}/5 mẫu).`, "ok");
+            refreshEnrolledList();
+          } else {
+            const errMap = {
+              no_face: "Không thấy mặt trong khung hình.",
+              face_too_small: "Mặt quá nhỏ/xa — hãy lại gần camera hơn.",
+              no_landmarks: "Không lấy được 5 điểm mặt — nhìn thẳng hơn.",
+              person_limit_reached: `"${name}" đã đủ 5/5 mẫu.`,
+              db_full: "Database đã đầy (150 mẫu).",
+              timeout: "Hết thời gian chờ frame xử lý.",
+            };
+            setEnrollMsg(errMap[data.error] || `Lỗi: ${data.error || "failed"}`, "err");
+          }
+        } catch {
+          setEnrollMsg("Không gọi được /face/enroll.", "err");
+        } finally {
+          el.enrollBtn.disabled = false;
+        }
+      }
+
+      async function fetchWithTimeout(url, timeoutMs = 2000) {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+          const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+          return res;
+        } finally {
+          clearTimeout(tid);
+        }
+      }
+
+      async function pollFaces() {
+        if (!state.running || state.inFlight) return;
+        state.inFlight = true;
+        try {
+          const res = await fetchWithTimeout(`${state.baseHttp}/face?t=${Date.now()}`, 1800);
+          if (res.ok) {
+            const data = await res.json();
+            if (data.error) return;
+            state.lastFaceData = data;
+            setStatus("live", "Connected");
+            updateTelemetry(data);
+            drawOverlay();
+          }
+        } catch {
+          // Keep polling; transient timeout shouldn't break UI
+        } finally {
+          state.inFlight = false;
+        }
+      }
+
+      async function pollEvents() {
+        if (!state.running || !state.baseHttp || state.eventsInFlight) return;
+        state.eventsInFlight = true;
+        try {
+          const res = await fetchWithTimeout(`${state.baseHttp}/face/events?t=${Date.now()}`, 1800);
+          if (!res.ok) return;
+          const data = await res.json();
+          const events = Array.isArray(data.events) ? data.events : [];
+          el.eventsSeq.textContent = `#${data.seq || 0}`;
+          if (events.length === 0) {
+            el.eventsList.innerHTML = `<div class="event-row"><span class="face-box">Waiting for faces...</span></div>`;
+            return;
+          }
+          el.eventsList.innerHTML = events.map((ev) => {
+            const isMatch = ev.status === "matched" && ev.name;
+            const cls = isMatch ? "face-score" : "face-score unknown";
+            const simPct = Math.round((ev.sim || 0) * 100);
+            const detPct = Math.round((ev.det || 0) * 100);
+            const title = isMatch ? `${escapeHtml(ev.name)} (${simPct}%)` : `Unknown (${simPct}%)`;
+            return `<div class="event-row"><span class="${cls}">#${ev.seq} ${title}</span><span class="face-box">c:${detPct}% · ${ev.latency_ms}ms</span></div>`;
+          }).join("");
+        } catch {
+          // Ignore transient polling error
+        } finally {
+          state.eventsInFlight = false;
+        }
+      }
+
+      function restartPollTimer() {
+        if (state.pollTimer) {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+        }
+        if (state.running) {
+          const FACE_POLL_MS = 200;
+          state.pollTimer = setInterval(pollFaces, FACE_POLL_MS);
+          pollFaces();
+        }
+      }
+
+      function restartEventTimer() {
+        if (state.eventTimer) {
+          clearInterval(state.eventTimer);
+          state.eventTimer = null;
+        }
+        if (state.running) {
+          state.eventTimer = setInterval(pollEvents, 500);
+          pollEvents();
+        }
+      }
+
+      function clearStreamTimers() {
+        if (state.streamReconnectTimer) {
+          clearTimeout(state.streamReconnectTimer);
+          state.streamReconnectTimer = null;
+        }
+        if (state.streamInitTimer) {
+          clearTimeout(state.streamInitTimer);
+          state.streamInitTimer = null;
+        }
+      }
+
+      async function stopLivePort81() {
+        clearStreamTimers();
+        if (!state.liveStreamActive) return;
+        state.liveStreamActive = false;
+        state.streamHasFrame = false;
+        el.streamImg.removeAttribute("src");
+        if (state.baseHttp) {
+          await fetchWithTimeout(`${state.baseHttp}/stream/stop`, 800).catch(() => { });
+        }
+      }
+
+      function scheduleStreamReconnect(delayMs = 1200) {
+        if (!state.running || el.ctrlSnapPreview.value !== "live" || !state.streamUrl) {
+          return;
+        }
+        clearStreamTimers();
+        state.streamReconnectTimer = setTimeout(async () => {
+          state.streamReconnectTimer = null;
+          if (!state.running || el.ctrlSnapPreview.value !== "live" || !state.streamUrl) {
+            return;
+          }
+          if (state.baseHttp) {
+            await fetchWithTimeout(`${state.baseHttp}/stream/stop`, 800).catch(() => { });
+          }
+          if (state.running && el.ctrlSnapPreview.value === "live" && state.streamUrl) {
+            startLivePort81();
+          }
+        }, delayMs);
+      }
+
+      function startLivePort81() {
+        if (!state.running || !state.streamUrl) return;
+        clearStreamTimers();
+        state.liveStreamActive = true;
+        state.streamHasFrame = false;
+        if (state.activeObjectUrl) {
+          URL.revokeObjectURL(state.activeObjectUrl);
+          state.activeObjectUrl = null;
+        }
+        el.streamImg.src = `${state.streamUrl}?t=${Date.now()}`;
+        el.streamImg.classList.add("visible");
+        el.stageEmpty.style.display = "none";
+        state.streamInitTimer = setTimeout(() => {
+          state.streamInitTimer = null;
+          if (state.running && state.liveStreamActive && !state.streamHasFrame) {
+            scheduleStreamReconnect(1000);
+          }
+        }, 6000);
+      }
+
+      async function restartSnapPreviewTimer() {
+        if (state.snapPreviewTimer) {
+          clearInterval(state.snapPreviewTimer);
+          state.snapPreviewTimer = null;
+        }
+        const mode = el.ctrlSnapPreview.value;
+        if (state.running && mode === "live" && state.streamUrl) {
+          await stopLivePort81();
+          if (state.running && el.ctrlSnapPreview.value === "live" && state.streamUrl) {
+            startLivePort81();
+          }
+        } else {
+          const wasLive = state.liveStreamActive;
+          await stopLivePort81();
+          if (state.running) {
+            const ms = Number(mode) || 0;
+            if (ms > 0) {
+              state.snapPreviewTimer = setInterval(refreshStageCapture, ms);
+              refreshStageCapture();
+            } else if (wasLive) {
+              refreshStageCapture();
+            }
+          }
+        }
+        updateHudLeft();
+      }
+
+      async function syncStatus() {
+        const res = await fetchWithTimeout(`${state.baseHttp}/status`, 3000);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const st = await res.json();
+
+        if (st.brightness != null) {
+          el.ctrlBrightness.value = st.brightness;
+          el.valBrightness.textContent = st.brightness;
+        }
+        if (st.contrast != null) {
+          el.ctrlContrast.value = st.contrast;
+          el.valContrast.textContent = st.contrast;
+        }
+        if (st.saturation != null) {
+          el.ctrlSaturation.value = st.saturation;
+          el.valSaturation.textContent = st.saturation;
+        }
+        if (st.vflip != null) el.ctrlVflip.checked = Boolean(st.vflip);
+        if (st.hmirror != null) el.ctrlHmirror.checked = Boolean(st.hmirror);
+        if (st.face_detect != null) el.ctrlFaceDetect.checked = Boolean(st.face_detect);
+        if (st.det_thr != null) {
+          el.ctrlDetThr.value = st.det_thr;
+          el.valDetThr.textContent = `${st.det_thr}%`;
+        }
+        if (st.roi_zoom != null) {
+          el.ctrlRoiZoom.value = String(st.roi_zoom);
+        }
+        if (st.roi_pan != null) {
+          el.ctrlRoiPan.value = st.roi_pan;
+          el.valRoiPan.textContent = st.roi_pan;
+        }
+        if (st.roi_tilt != null) {
+          el.ctrlRoiTilt.value = st.roi_tilt;
+          el.valRoiTilt.textContent = st.roi_tilt;
+        }
+        if (st.rec_enable != null) el.ctrlRecEnable.checked = Boolean(st.rec_enable);
+        if (st.rec_thr != null) {
+          el.ctrlRecThr.value = st.rec_thr;
+          el.valRecThr.textContent = `${st.rec_thr}%`;
+        }
+        refreshEnrolledList();
+        if (st.led_intensity === -1) {
+          el.ledGroup.style.display = "none";
+        } else if (st.led_intensity != null) {
+          el.ledGroup.style.display = "flex";
+          el.ctrlLed.value = st.led_intensity;
+          el.valLed.textContent = st.led_intensity;
+        }
+      }
+
+      function sendControl(variable, value, debounceMs = 0, onAfter = null) {
+        if (!state.baseHttp) return;
+        const exec = async () => {
+          try {
+            await fetchWithTimeout(
+              `${state.baseHttp}/control?var=${encodeURIComponent(variable)}&val=${encodeURIComponent(value)}`,
+              2500
+            );
+            if (typeof onAfter === "function") onAfter();
+          } catch {
+            showAlert(`Không gửi được lệnh ${variable}=${value} tới ESP32.`);
+          }
+        };
+        if (state.controlTimers.has(variable)) {
+          clearTimeout(state.controlTimers.get(variable));
+        }
+        if (debounceMs > 0) {
+          state.controlTimers.set(variable, setTimeout(exec, debounceMs));
+        } else {
+          exec();
+        }
+      }
+
+      async function connectMonitor() {
+        const parsed = parseHost(el.hostInput.value);
+        if (!parsed) {
+          showAlert("Địa chỉ IP / Host không hợp lệ. Ví dụ: 172.20.10.6");
+          return;
+        }
+
+        await disconnectMonitor();
+        localStorage.setItem(STORAGE_KEY, parsed.hostOnly);
+        state.baseHttp = parsed.baseHttp;
+        state.streamUrl = parsed.streamUrl;
+        el.endpointSub.textContent = `${parsed.hostOnly} · /face · /face/events`;
+
+        showAlert("");
+        setStatus("connecting", "Connecting...");
+        state.running = true;
+        el.connectBtn.disabled = true;
+        el.stopBtn.disabled = false;
+        el.captureBtn.disabled = false;
+        updateHudLeft();
+
+        try {
+          await syncStatus();
+          setStatus("live", "Connected");
+        } catch {
+          showAlert(`Không đọc được ${state.baseHttp}/status — kiểm tra IP ESP32, cùng mạng WiFi, hoặc mở bằng HTTP.`);
+        }
+
+        if (el.ctrlSnapPreview.value !== "live") {
+          await refreshStageCapture();
+        }
+        restartPollTimer();
+        restartEventTimer();
+        await restartSnapPreviewTimer();
+      }
+
+      function disconnectMonitor() {
+        state.running = false;
+        const stopPromise = stopLivePort81();
+        if (state.pollTimer) {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+        }
+        if (state.eventTimer) {
+          clearInterval(state.eventTimer);
+          state.eventTimer = null;
+        }
+        if (state.snapPreviewTimer) {
+          clearInterval(state.snapPreviewTimer);
+          state.snapPreviewTimer = null;
+        }
+        el.streamImg.removeAttribute("src");
+        el.streamImg.classList.remove("visible");
+        if (state.activeObjectUrl) {
+          URL.revokeObjectURL(state.activeObjectUrl);
+          state.activeObjectUrl = null;
+        }
+        el.stageEmpty.style.display = "flex";
+        el.connectBtn.disabled = false;
+        el.stopBtn.disabled = true;
+        el.captureBtn.disabled = true;
+        state.lastFaceData = null;
+        state.pollTimestamps = [];
+        el.mFps.textContent = "HEADLESS";
+        el.mPollHz.textContent = "0.0 Hz";
+        updateHudLeft();
+        setStatus("", "Disconnected");
+        drawOverlay();
+        return stopPromise;
+      }
+
+      async function captureSnapshot() {
+        if (!state.baseHttp) return;
+        const url = `${state.baseHttp}/capture?t=${Date.now()}`;
+        const timeStr = new Date().toLocaleTimeString("vi-VN", { hour12: false });
+        try {
+          const res = await fetchWithTimeout(url, 5000);
+          if (!res.ok) throw new Error("Capture failed");
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          if (!state.liveStreamActive) {
+            const stageUrl = URL.createObjectURL(blob);
+            if (state.activeObjectUrl) {
+              URL.revokeObjectURL(state.activeObjectUrl);
+            }
+            state.activeObjectUrl = stageUrl;
+            el.streamImg.src = stageUrl;
+            el.streamImg.classList.add("visible");
+            el.stageEmpty.style.display = "none";
+          }
+          state.snapshots.unshift({ objUrl, timeStr });
+          if (state.snapshots.length > MAX_SNAPS) {
+            const removed = state.snapshots.pop();
+            if (removed) URL.revokeObjectURL(removed.objUrl);
+          }
+          renderSnapshots();
+        } catch {
+          showAlert("Chụp ảnh /capture thất bại.");
+        }
+      }
+
+      function renderSnapshots() {
+        if (state.snapshots.length === 0) {
+          el.filmstrip.innerHTML = `<span class="filmstrip-empty">Bấm Capture (hoặc phím C) để chụp ảnh hiệu chỉnh ROI có vẽ khung từ ESP32.</span>`;
+          return;
+        }
+        el.filmstrip.innerHTML = state.snapshots.map((s, idx) => `
+          <div class="snap-item">
+            <img src="${s.objUrl}" alt="Snapshot ${idx + 1}" />
+            <div class="snap-meta">
+              <span>${s.timeStr}</span>
+              <a class="snap-dl" href="${s.objUrl}" download="esp32_capture_${s.timeStr.replace(/:/g, "")}.jpg">Save</a>
+            </div>
+          </div>
+        `).join("");
+      }
+
+      el.streamImg.addEventListener("load", () => {
+        if (!state.running) return;
+        if (state.liveStreamActive) {
+          state.streamHasFrame = true;
+          clearStreamTimers();
+        }
+        updateHudLeft();
+        drawOverlay();
+      });
+
+      el.streamImg.addEventListener("error", () => {
+        if (!state.running || !state.liveStreamActive) return;
+        state.streamHasFrame = false;
+        scheduleStreamReconnect(1000);
+      });
+
+      // Buttons
+      el.connectBtn.addEventListener("click", connectMonitor);
+      el.retryBtn.addEventListener("click", connectMonitor);
+      el.stopBtn.addEventListener("click", disconnectMonitor);
+      el.captureBtn.addEventListener("click", captureSnapshot);
+      el.clearSnapsBtn.addEventListener("click", () => {
+        state.snapshots.forEach((s) => URL.revokeObjectURL(s.objUrl));
+        state.snapshots = [];
+        renderSnapshots();
+      });
+      el.clearEventsBtn.addEventListener("click", async () => {
+        if (!state.baseHttp) return;
+        try {
+          await fetchWithTimeout(`${state.baseHttp}/face/events/clear`, 2000);
+          pollEvents();
+        } catch {
+          // Ignore transient error
+        }
+      });
+
+      el.fullscreenBtn.addEventListener("click", () => {
+        if (!document.fullscreenElement) {
+          el.stage.requestFullscreen?.();
+        } else {
+          document.exitFullscreen?.();
+        }
+      });
+
+      el.hostInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") connectMonitor();
+      });
+
+      // Control bindings
+      el.ctrlFaceDetect.addEventListener("change", () => {
+        sendControl("face_detect", el.ctrlFaceDetect.checked ? 1 : 0);
+      });
+
+      el.ctrlOverlay.addEventListener("change", () => {
+        state.showOverlay = el.ctrlOverlay.checked;
+        el.hudRight.innerHTML = `OVERLAY <strong>${state.showOverlay ? "ON" : "OFF"}</strong>`;
+        drawOverlay();
+      });
+
+      el.ctrlDetThr.addEventListener("input", () => {
+        el.valDetThr.textContent = `${el.ctrlDetThr.value}%`;
+        sendControl("det_thr", el.ctrlDetThr.value, 120);
+      });
+
+      el.ctrlSnapPreview.addEventListener("change", restartSnapPreviewTimer);
+
+      el.ctrlRoiZoom.addEventListener("change", () => {
+        sendControl("roi_zoom", el.ctrlRoiZoom.value, 0, () => {
+          setTimeout(refreshStageCapture, 180);
+        });
+      });
+
+      el.ctrlRoiPan.addEventListener("input", () => {
+        el.valRoiPan.textContent = el.ctrlRoiPan.value;
+        sendControl("roi_pan", el.ctrlRoiPan.value, 150, () => {
+          setTimeout(refreshStageCapture, 180);
+        });
+      });
+
+      el.ctrlRoiTilt.addEventListener("input", () => {
+        el.valRoiTilt.textContent = el.ctrlRoiTilt.value;
+        sendControl("roi_tilt", el.ctrlRoiTilt.value, 150, () => {
+          setTimeout(refreshStageCapture, 180);
+        });
+      });
+
+      el.ctrlRecEnable.addEventListener("change", () => {
+        sendControl("rec_enable", el.ctrlRecEnable.checked ? 1 : 0);
+      });
+
+      el.ctrlRecThr.addEventListener("input", () => {
+        el.valRecThr.textContent = `${el.ctrlRecThr.value}%`;
+        sendControl("rec_thr", el.ctrlRecThr.value, 120);
+      });
+
+      el.enrollBtn.addEventListener("click", enrollCurrentFace);
+      el.enrollNameInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") enrollCurrentFace();
+      });
+
+      el.enrolledList.addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-del-name]");
+        if (!btn || !state.baseHttp) return;
+        const name = btn.getAttribute("data-del-name");
+        try {
+          await fetchWithTimeout(`${state.baseHttp}/face/delete?name=${encodeURIComponent(name)}`, 2500);
+          setEnrollMsg(`Đã xóa "${name}".`, "ok");
+          refreshEnrolledList();
+        } catch {
+          setEnrollMsg(`Xóa "${name}" thất bại.`, "err");
+        }
+      });
+
+      el.clearEnrolledBtn.addEventListener("click", async () => {
+        if (!state.baseHttp) return;
+        try {
+          await fetchWithTimeout(`${state.baseHttp}/face/clear`, 2500);
+          setEnrollMsg("Đã xóa toàn bộ khuôn mặt.", "ok");
+          refreshEnrolledList();
+        } catch {
+          setEnrollMsg("Không xóa được database.", "err");
+        }
+      });
+
+      el.ctrlBrightness.addEventListener("input", () => {
+        el.valBrightness.textContent = el.ctrlBrightness.value;
+        sendControl("brightness", el.ctrlBrightness.value, 100);
+      });
+
+      el.ctrlContrast.addEventListener("input", () => {
+        el.valContrast.textContent = el.ctrlContrast.value;
+        sendControl("contrast", el.ctrlContrast.value, 100);
+      });
+
+      el.ctrlSaturation.addEventListener("input", () => {
+        el.valSaturation.textContent = el.ctrlSaturation.value;
+        sendControl("saturation", el.ctrlSaturation.value, 100);
+      });
+
+      el.ctrlVflip.addEventListener("change", () => {
+        sendControl("vflip", el.ctrlVflip.checked ? 1 : 0, 0, () => {
+          setTimeout(refreshStageCapture, 150);
+        });
+      });
+
+      el.ctrlHmirror.addEventListener("change", () => {
+        sendControl("hmirror", el.ctrlHmirror.checked ? 1 : 0, 0, () => {
+          setTimeout(refreshStageCapture, 150);
+        });
+      });
+
+      el.ctrlLed.addEventListener("input", () => {
+        el.valLed.textContent = el.ctrlLed.value;
+        sendControl("led_intensity", el.ctrlLed.value, 80);
+      });
+
+      // Resize observer keeps bounding boxes locked onto preview
+      if (typeof ResizeObserver !== "undefined") {
+        new ResizeObserver(() => {
+          drawOverlay();
+          drawSparkline();
+        }).observe(el.stage);
+      }
+      window.addEventListener("resize", () => {
+        drawOverlay();
+        drawSparkline();
+      });
+      document.addEventListener("fullscreenchange", drawOverlay);
+
+      // Keyboard shortcuts
+      document.addEventListener("keydown", (e) => {
+        const tag = (e.target && e.target.tagName) || "";
+        if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+        if (e.code === "Space") {
+          e.preventDefault();
+          state.running ? disconnectMonitor() : connectMonitor();
+        } else if (e.key === "c" || e.key === "C") {
+          if (state.running) captureSnapshot();
+        } else if (e.key === "o" || e.key === "O") {
+          el.ctrlOverlay.checked = !el.ctrlOverlay.checked;
+          el.ctrlOverlay.dispatchEvent(new Event("change"));
+        } else if (e.key === "f" || e.key === "F") {
+          el.fullscreenBtn.click();
+        }
+      });
+
+      // Init host from URL ?host= or localStorage
+      const params = new URLSearchParams(window.location.search);
+      const queryHost = params.get("host");
+      const savedHost = localStorage.getItem(STORAGE_KEY);
+      if (queryHost) {
+        el.hostInput.value = queryHost;
+        connectMonitor();
+      } else if (savedHost) {
+        el.hostInput.value = savedHost;
+      }
+    })();
+  </script>
+</body>
+
+</html>
