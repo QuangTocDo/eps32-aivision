@@ -22,11 +22,7 @@ bool face_detector_init();
 bool apply_camera_roi(int zoom_level, int pan_pct, int tilt_pct);
 void set_ai_pipeline_ready(bool ready);
 
-void setup() {
-  Serial.begin(115200);
-  Serial.setDebugOutput(true);
-  Serial.println();
-
+bool init_camera_hw(bool do_deinit = false) {
   camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer = LEDC_TIMER_0;
@@ -46,7 +42,7 @@ void setup() {
   config.pin_sccb_scl = SIOC_GPIO_NUM;
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
-  config.xclk_freq_hz = 12000000;
+  config.xclk_freq_hz = 16000000;
   config.frame_size = FRAMESIZE_QVGA;
   config.pixel_format = PIXFORMAT_JPEG;  // Hardware JPEG + OV3660 3.2x crop (~15 FPS smooth)
   config.grab_mode = CAMERA_GRAB_LATEST;
@@ -60,10 +56,13 @@ void setup() {
 #endif
 
   // camera init
+  if (do_deinit) {
+    esp_camera_deinit();  // dùng khi phục hồi camera sau lúc đã init
+  }
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK) {
-    Serial.printf("Camera init failed with error 0x%x", err);
-    return;
+    Serial.printf("Camera init failed with error 0x%x\n", err);
+    return false;
   }
 
   sensor_t *s = esp_camera_sensor_get();
@@ -82,9 +81,29 @@ void setup() {
 #if defined(CAMERA_MODEL_ESP32S3_EYE)
   s->set_vflip(s, 1);
 #endif
+  return true;
+}
 
+// Được app_httpd.cpp gọi khi camera ngừng trả frame (treo): init lại toàn bộ.
+bool camera_reinit_hw() {
+  return init_camera_hw(true);
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial.setDebugOutput(true);
+  Serial.println();
+
+  if (!init_camera_hw()) {
+    return;
+  }
   // Default 3.2x OV3660 hardware crop (640x480 -> 320x240) for 2-3 m face recognition
-  apply_camera_roi(3, 0, 0);
+  if (!apply_camera_roi(3, 0, 0)) {
+    Serial.println("[roi] boot apply failed, retrying after camera re-init");
+    if (init_camera_hw(true)) {
+      apply_camera_roi(3, 0, 0);
+    }
+  }
 
 // Setup LED FLash if LED pin is defined in camera_pins.h
 #if defined(LED_GPIO_NUM)

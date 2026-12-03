@@ -206,8 +206,8 @@ void telegram_notify_init() {
     Serial.println("[tg] FAILED to create queue");
     return;
   }
-  // Core 1, ưu tiên thấp: không tranh CPU với WiFi/AI trên core 0.
-  if (xTaskCreatePinnedToCore(telegram_task, "tg_task", 12288, nullptr, 1, nullptr, 1) != pdPASS) {
+  // Core 1, ưu tiên 3 (cao hơn AI = 2, thấp hơn httpd): chỉ chạy ngắn khi có tin; không tranh CPU với WiFi trên core 0.
+  if (xTaskCreatePinnedToCore(telegram_task, "tg_task", 12288, nullptr, 3, nullptr, 1) != pdPASS) {
     Serial.println("[tg] FAILED to create task");
     return;
   }

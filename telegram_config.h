@@ -14,10 +14,10 @@
 #define TELEGRAM_COOLDOWN_MS 10000
 
 // 1 = báo cả người lạ, 0 = chỉ báo người đã đăng ký.
-#define TELEGRAM_NOTIFY_UNKNOWN 1
+#define TELEGRAM_NOTIFY_UNKNOWN 0
 
 // Người lạ chỉ được báo khi thấy liên tiếp từng này lần nhận diện (giảm báo nhầm khi nhận diện chập chờn).
-#define TELEGRAM_UNKNOWN_MIN_HITS 3
+#define TELEGRAM_UNKNOWN_MIN_HITS 2
 
 // Gửi 1 tin "ESP32 online + IP" mỗi lần khởi động.
 #define TELEGRAM_SEND_BOOT_MESSAGE 1
