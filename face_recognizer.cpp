@@ -29,7 +29,7 @@ constexpr char kDbMagic[4] = {'F', 'D', 'B', '1'};
 constexpr uint16_t kDbVersion = 1;
 constexpr int kMaxSamplesPerPerson = 5;
 constexpr int kMaxTotalSamples = 150;
-constexpr float kDefaultSimThr = 0.55f;
+constexpr float kDefaultSimThr = 0.35f;
 
 #pragma pack(push, 1)
 struct FaceDbHeader {

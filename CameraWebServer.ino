@@ -42,9 +42,9 @@ bool init_camera_hw(bool do_deinit = false) {
   config.pin_sccb_scl = SIOC_GPIO_NUM;
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
-  config.xclk_freq_hz = 16000000;
+  config.xclk_freq_hz = 12000000;
   config.frame_size = FRAMESIZE_QVGA;
-  config.pixel_format = PIXFORMAT_JPEG;  // Hardware JPEG + OV3660 3.2x crop (~15 FPS smooth)
+  config.pixel_format = PIXFORMAT_RGB565;  // Direct RGB565 320x240 for zero-decode AI inference
   config.grab_mode = CAMERA_GRAB_LATEST;
   config.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
   config.jpeg_quality = 14;
@@ -68,9 +68,12 @@ bool init_camera_hw(bool do_deinit = false) {
   sensor_t *s = esp_camera_sensor_get();
   // initial sensors are flipped vertically and colors are a bit saturated
   if (s->id.PID == OV3660_PID) {
-    s->set_vflip(s, 1);        // flip it back
+    s->set_vflip(s, 0);        // always disable vertical flip
     s->set_brightness(s, 1);   // up the brightness just a bit
     s->set_saturation(s, -2);  // lower the saturation
+    if (s->set_aec2) {
+      s->set_aec2(s, 1);       // always enable Night Mode
+    }
   }
 
 #if defined(CAMERA_MODEL_M5STACK_WIDE) || defined(CAMERA_MODEL_M5STACK_ESP32CAM)
@@ -79,8 +82,11 @@ bool init_camera_hw(bool do_deinit = false) {
 #endif
 
 #if defined(CAMERA_MODEL_ESP32S3_EYE)
-  s->set_vflip(s, 1);
+  s->set_vflip(s, 0);
 #endif
+  if (s->set_aec2) {
+    s->set_aec2(s, 1);
+  }
   return true;
 }
 
@@ -97,11 +103,11 @@ void setup() {
   if (!init_camera_hw()) {
     return;
   }
-  // Default 3.2x OV3660 hardware crop (640x480 -> 320x240) for 2-3 m face recognition
-  if (!apply_camera_roi(3, 0, 0)) {
+  // Default 1x full-FOV QVGA 320x240 for wider coverage
+  if (!apply_camera_roi(1, 0, 0)) {
     Serial.println("[roi] boot apply failed, retrying after camera re-init");
     if (init_camera_hw(true)) {
-      apply_camera_roi(3, 0, 0);
+      apply_camera_roi(1, 0, 0);
     }
   }
 
@@ -134,7 +140,7 @@ void setup() {
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                 (unsigned)ESP.getFreePsram());
 
-  Serial.println("JPEG-ROI Every-Frame mode (OV3660 ROI 3.2x 320x240 + ESPDet 224 + MNP + MFN_S8_V1)");
+  Serial.println("RGB565-ROI Direct mode (OV3660 RGB565 1x 320x240 + ESPDet 224 + MNP + MFN_S8_V1)");
   Serial.print("Control/Events API: 'http://");
   Serial.print(WiFi.localIP());
   Serial.println("'");

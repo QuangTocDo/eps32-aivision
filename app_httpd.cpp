@@ -60,7 +60,7 @@ httpd_handle_t camera_httpd = NULL;
 
 static std::atomic<int8_t> detection_enabled{1};
 static std::atomic<int64_t> g_detect_pause_until_ms{0};
-static int g_roi_zoom = 3;
+static int g_roi_zoom = 1;
 static int g_roi_pan = 0;
 static int g_roi_tilt = 0;
 static char g_http_json_buf[2048];
@@ -113,6 +113,7 @@ bool jpeg_dims(const uint8_t *d, size_t n, int &w, int &h) {
 }
 
 constexpr size_t kMaxSharedJpgBytes = 96 * 1024;
+constexpr size_t kMaxWorkFrameBytes = 160 * 1024;  // Fits 320x240 RGB565 (153,600 B) and JPEG frames
 
 SemaphoreHandle_t g_cam_mutex = nullptr;
 SemaphoreHandle_t g_latest_jpg_mutex = nullptr;
@@ -190,9 +191,9 @@ void camera_recover() {
 
 void face_detect_task(void *arg) {
   (void)arg;
-  uint8_t *work_buf = static_cast<uint8_t *>(heap_caps_malloc(kMaxSharedJpgBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  uint8_t *work_buf = static_cast<uint8_t *>(heap_caps_malloc(kMaxWorkFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!work_buf) {
-    work_buf = static_cast<uint8_t *>(malloc(kMaxSharedJpgBytes));
+    work_buf = static_cast<uint8_t *>(malloc(kMaxWorkFrameBytes));
   }
   if (!work_buf) {
     log_e("Failed to allocate face_detect_task work buffer");
@@ -214,6 +215,9 @@ void face_detect_task(void *arg) {
 
     // Lấy frame mới nhất trực tiếp từ camera (GRAB_LATEST) thay vì chờ stream chép sang -> bớt trễ.
     size_t work_len = 0;
+    pixformat_t work_fmt = PIXFORMAT_JPEG;
+    uint16_t work_w = 0;
+    uint16_t work_h = 0;
     static int s_fb_fail = 0;
     static int64_t s_last_recover_ms = 0;
     camera_fb_t *fb = locked_fb_get();
@@ -228,8 +232,15 @@ void face_detect_task(void *arg) {
       s_fb_fail = 0;
     }
     if (fb) {
-      if (fb->format == PIXFORMAT_JPEG && fb->len > 0 && fb->len <= kMaxSharedJpgBytes) {
+      if (fb->format == PIXFORMAT_RGB565 && fb->len > 0 && fb->len <= kMaxWorkFrameBytes) {
         memcpy(work_buf, fb->buf, fb->len);
+        work_fmt = PIXFORMAT_RGB565;
+        work_w = fb->width;
+        work_h = fb->height;
+        work_len = fb->len;
+      } else if (fb->format == PIXFORMAT_JPEG && fb->len > 0 && fb->len <= kMaxWorkFrameBytes) {
+        memcpy(work_buf, fb->buf, fb->len);
+        work_fmt = PIXFORMAT_JPEG;
         work_len = fb->len;
       }
       locked_fb_return(fb);
@@ -237,10 +248,18 @@ void face_detect_task(void *arg) {
 
     if (work_len > 0) {
       // Camera đôi khi giữ sai độ phân giải sau khi khởi động (640x480 / 320x320) -> AI chậm gấp nhiều lần.
-      // Kiểm tra header JPEG và tự áp lại ROI 320x240; nếu 2 lần liên tiếp không hết thì phục hồi camera.
-      int jw = 0, jh = 0;
+      // Kiểm tra kích thước frame và tự áp lại ROI 320x240; nếu 2 lần liên tiếp không hết thì phục hồi camera.
+      int fw = 0, fh = 0;
+      bool dims_known = false;
+      if (work_fmt == PIXFORMAT_RGB565) {
+        dims_known = true;
+        fw = work_w;
+        fh = work_h;
+      } else {
+        dims_known = jpeg_dims(work_buf, work_len, fw, fh);
+      }
       static int s_bad_dim_retries = 0;
-      if (jpeg_dims(work_buf, work_len, jw, jh) && (jw != 320 || jh != 240)) {
+      if (dims_known && (fw != 320 || fh != 240)) {
         static int64_t s_last_fix_ms = 0;
         int64_t fix_now = esp_timer_get_time() / 1000;
         if (fix_now - s_last_fix_ms > 2500) {
@@ -248,10 +267,10 @@ void face_detect_task(void *arg) {
           ++s_bad_dim_retries;
           if (s_bad_dim_retries >= 2) {
             s_bad_dim_retries = 0;
-            Serial.printf("[roi] frame still %dx%d after ROI re-apply -> recovering camera\n", jw, jh);
+            Serial.printf("[roi] frame still %dx%d after ROI re-apply -> recovering camera\n", fw, fh);
             camera_recover();
           } else {
-            Serial.printf("[roi] frame is %dx%d, expected 320x240 -> re-applying ROI\n", jw, jh);
+            Serial.printf("[roi] frame is %dx%d, expected 320x240 -> re-applying ROI\n", fw, fh);
             apply_camera_roi(g_roi_zoom, g_roi_pan, g_roi_tilt);
           }
         }
@@ -259,7 +278,11 @@ void face_detect_task(void *arg) {
         continue;
       }
       s_bad_dim_retries = 0;
-      face_detector_detect_jpeg(work_buf, work_len, false);
+      if (work_fmt == PIXFORMAT_RGB565) {
+        face_detector_detect_rgb565(work_buf, work_w, work_h, false);
+      } else {
+        face_detector_detect_jpeg(work_buf, work_len, false);
+      }
       vTaskDelay(pdMS_TO_TICKS(face_detector_get_recommended_delay_ms()));
     } else {
       vTaskDelay(pdMS_TO_TICKS(10));
@@ -343,6 +366,9 @@ bool apply_camera_roi(int zoom_level, int pan_pct, int tilt_pct) {
     res = s->set_res_raw(s, sx, sy, ex, ey, 16, 6, tx, ty, 320, 240, true, false);
   }
   if (res == 0) {
+    if (s->set_aec2) {
+      s->set_aec2(s, 1);  // giữ Night Mode luôn bật sau khi đổi framesize/ROI
+    }
     for (int i = 0; i < 2; ++i) {
       camera_fb_t *stale = esp_camera_fb_get();
       if (stale) {
@@ -562,6 +588,12 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   if (!stream_frame_buf) {
     stream_frame_buf = static_cast<uint8_t *>(malloc(kMaxSharedJpgBytes + kStreamHdrReserve));
   }
+  uint8_t *raw_stream_buf = static_cast<uint8_t *>(
+    heap_caps_malloc(kMaxWorkFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+  );
+  if (!raw_stream_buf) {
+    raw_stream_buf = static_cast<uint8_t *>(malloc(kMaxWorkFrameBytes));
+  }
 
   camera_fb_t *fb = NULL;
   struct timeval _timestamp;
@@ -644,15 +676,46 @@ static esp_err_t stream_handler(httpd_req_t *req) {
         _jpg_buf_len = fb->len;
       }
     } else {
-      bool jpeg_converted = frame2jpg(fb, 80, &conv_buf, &_jpg_buf_len);
-      locked_fb_return(fb);
-      fb = NULL;
+      bool jpeg_converted = false;
+      if (fb->format == PIXFORMAT_RGB565 && raw_stream_buf && fb->len > 0 && fb->len <= kMaxWorkFrameBytes) {
+        size_t raw_len = fb->len;
+        uint16_t w = fb->width;
+        uint16_t h = fb->height;
+        memcpy(raw_stream_buf, fb->buf, raw_len);
+        locked_fb_return(fb);
+        fb = NULL;
+        jpeg_converted = fmt2jpg(raw_stream_buf, raw_len, w, h, PIXFORMAT_RGB565, 65, &conv_buf, &_jpg_buf_len);
+      } else {
+        jpeg_converted = frame2jpg(fb, 65, &conv_buf, &_jpg_buf_len);
+        locked_fb_return(fb);
+        fb = NULL;
+      }
       if (!jpeg_converted || !conv_buf) {
         if (conv_buf) {
           free(conv_buf);
           conv_buf = NULL;
         }
         res = ESP_FAIL;
+      } else if (stream_frame_buf && _jpg_buf_len > 0 && _jpg_buf_len <= kMaxSharedJpgBytes) {
+        size_t blen = strlen(_STREAM_BOUNDARY);
+        int hlen_i = snprintf(
+          reinterpret_cast<char *>(stream_frame_buf + blen),
+          kStreamHdrReserve - blen,
+          _STREAM_PART,
+          static_cast<unsigned>(_jpg_buf_len),
+          static_cast<int>(_timestamp.tv_sec),
+          static_cast<int>(_timestamp.tv_usec)
+        );
+        if (hlen_i > 0 && blen + static_cast<size_t>(hlen_i) < kStreamHdrReserve) {
+          size_t hdr_len = blen + static_cast<size_t>(hlen_i);
+          size_t total_len = hdr_len + _jpg_buf_len;
+          memcpy(stream_frame_buf, _STREAM_BOUNDARY, blen);
+          memcpy(stream_frame_buf + hdr_len, conv_buf, _jpg_buf_len);
+          res = httpd_resp_send_chunk(req, reinterpret_cast<const char *>(stream_frame_buf), total_len);
+          sent_single_chunk = true;
+        } else {
+          _jpg_buf = conv_buf;
+        }
       } else {
         _jpg_buf = conv_buf;
       }
@@ -690,6 +753,9 @@ static esp_err_t stream_handler(httpd_req_t *req) {
 
   if (res == ESP_OK) {
     httpd_resp_send_chunk(req, NULL, 0);
+  }
+  if (raw_stream_buf) {
+    free(raw_stream_buf);
   }
   if (stream_frame_buf) {
     free(stream_frame_buf);
@@ -748,7 +814,7 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
   int res = 0;
 
   if (!strcmp(variable, "framesize")) {
-    if (s->pixformat == PIXFORMAT_JPEG) {
+    if (s->pixformat == PIXFORMAT_JPEG || s->pixformat == PIXFORMAT_RGB565) {
       framesize_t target = (val > FRAMESIZE_QVGA) ? FRAMESIZE_QVGA : (framesize_t)val;
       res = s->set_framesize(s, target);
     }
@@ -1491,7 +1557,7 @@ void startCameraServer() {
   esp_err_t stream_srv_err = httpd_start(&stream_httpd, &config);
   if (stream_srv_err == ESP_OK) {
     httpd_register_uri_handler(stream_httpd, &stream_uri);
-    Serial.printf("[httpd] Stream port %u started (hardware JPEG)\n", config.server_port);
+    Serial.printf("[httpd] Stream port %u started (MJPEG)\n", config.server_port);
   } else {
     unsigned free_int = (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     unsigned largest = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);

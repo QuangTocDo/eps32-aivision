@@ -33,7 +33,7 @@ static const char *TAG = "face_detector";
 
 namespace {
 constexpr int kModelInputSize = 224;
-constexpr float kDefaultScoreThr = 0.40f;
+constexpr float kDefaultScoreThr = 0.35f;
 constexpr float kDefaultNmsThr = 0.70f;
 constexpr float kMnpLandmarkThr = 0.25f;
 constexpr float kMnpNmsThr = 0.50f;
@@ -184,12 +184,17 @@ struct Track {
   char name[32] = {0};
   float sim = 0.0f;
   bool matched = false;
+  int unknown_attempts = 0;
+  int64_t first_seen_ms = 0;
+  int64_t last_seen_ms = 0;
   int64_t rec_ms = 0;  // thời điểm MFN thật sự chạy lần cuối cho khuôn mặt này
 };
 constexpr int kMaxTracks = 4;
-constexpr int64_t kTrackReuseMs = 4000;          // người đã xác thực: dùng lại tới 4s
-constexpr int64_t kUnknownRecIntervalMs = 450;   // người lạ: thử MFN lại mỗi 450 ms, giữa khoảng vẫn bám bằng MNP
-constexpr int64_t kFullScanIntervalMs = 600;     // tối đa 600 ms chạy lại ESPDet toàn khung hình để bắt mặt mới
+constexpr int64_t kTrackLostGraceMs = 700;       // giữ phiên bám nếu chưa mất dấu quá 700 ms
+constexpr int64_t kUnknownFastRetryMs = 400;     // lần unknown đầu: thử lại nhanh sau 400 ms
+constexpr int64_t kUnknownSlowRetryMs = 1500;    // từ lần unknown thứ 2 trở đi: giãn ra 1500 ms
+constexpr int64_t kFullScanIntervalMs = 1500;    // giãn quét ESPDet toàn khung lên 1500 ms khi đang bám tốt
+constexpr int64_t kPoseWaitMaxMs = 250;          // tối đa chờ 250 ms cho góc mặt đẹp trước khi vẫn cho chạy MFN
 
 struct FaceDetectorState {
   Track tracks[kMaxTracks];
@@ -233,8 +238,7 @@ const Track *find_track(const std::vector<int> &box, int64_t now_ms) {
   int cy = (box[1] + box[3]) / 2;
   for (int i = 0; i < g_state.track_count; ++i) {
     const Track &t = g_state.tracks[i];
-    int64_t max_age = t.matched ? kTrackReuseMs : kUnknownRecIntervalMs;
-    if (now_ms - t.rec_ms > max_age) {
+    if (now_ms - t.last_seen_ms > kTrackLostGraceMs) {
       continue;
     }
     int tw = t.box[2] - t.box[0];
@@ -250,6 +254,33 @@ const Track *find_track(const std::vector<int> &box, int64_t now_ms) {
     }
   }
   return nullptr;
+}
+
+bool is_pose_ready_for_mfn(const std::vector<int> &box, const std::vector<int> &kp, int img_w, int img_h) {
+  if (box.size() != 4 || kp.size() != 10) {
+    return false;
+  }
+  int bw = box[2] - box[0];
+  int bh = box[3] - box[1];
+  if (bw < 28 || bh < 28) {
+    return false;
+  }
+  if (box[0] < 2 || box[1] < 2 || box[2] > img_w - 3 || box[3] > img_h - 3) {
+    return false;
+  }
+  // Thứ tự landmark MNP trong ESP-DL: [0..1] mắt trái, [2..3] khóe miệng trái, [4..5] mũi, [6..7] mắt phải, [8..9] khóe miệng phải.
+  int min_eye_x = std::min(kp[0], kp[6]);
+  int max_eye_x = std::max(kp[0], kp[6]);
+  int eye_span = max_eye_x - min_eye_x;
+  if (eye_span < std::max(10, bw / 5)) {
+    return false;
+  }
+  int left_dist = kp[4] - min_eye_x;
+  int right_dist = max_eye_x - kp[4];
+  if (left_dist <= 0 || right_dist <= 0) {
+    return false;
+  }
+  return std::min(left_dist, right_dist) * 4 >= std::max(left_dist, right_dist);
 }
 
 int box_area_vec(const std::vector<int> &box) {
@@ -733,29 +764,49 @@ int face_detector_detect(dl::image::img_t &img, bool draw_annotations) {
 
     int64_t loop_now_ms = esp_timer_get_time() / 1000;
     const Track *tr = find_track(rec.box, loop_now_ms);
-    if (tr) {
-      if (tr->matched) {
-        snprintf(rec.status, sizeof(rec.status), "matched");
-        strncpy(rec.name, tr->name, sizeof(rec.name) - 1);
-        rec.name[sizeof(rec.name) - 1] = '\0';
-        rec.sim = tr->sim;
-        rec.confirmed = true;
-      } else {
-        snprintf(rec.status, sizeof(rec.status), "unknown");
-        rec.name[0] = '\0';
-        rec.sim = tr->sim;
-        rec.confirmed = false;
-      }
+    if (tr && tr->matched) {
+      // Session Lock: khi track đã xác thực được tên, không chạy lại MFN chừng nào MNP còn bám dính mặt.
+      snprintf(rec.status, sizeof(rec.status), "matched");
+      strncpy(rec.name, tr->name, sizeof(rec.name) - 1);
+      rec.name[sizeof(rec.name) - 1] = '\0';
+      rec.sim = tr->sim;
+      rec.confirmed = true;
       if (next_track_count < kMaxTracks) {
         Track &nt = next_tracks[next_track_count++];
         for (int k = 0; k < 4; ++k) nt.box[k] = rec.box.size() == 4 ? rec.box[k] : tr->box[k];
         snprintf(nt.name, sizeof(nt.name), "%s", tr->name);
         nt.sim = tr->sim;
-        nt.matched = tr->matched;
+        nt.matched = true;
+        nt.unknown_attempts = 0;
+        nt.first_seen_ms = tr->first_seen_ms > 0 ? tr->first_seen_ms : loop_now_ms;
+        nt.last_seen_ms = loop_now_ms;
         nt.rec_ms = tr->rec_ms;
       }
       ++reused_calls;
       continue;
+    }
+
+    if (tr && !tr->matched && tr->rec_ms > 0) {
+      int64_t retry_ms = (tr->unknown_attempts <= 1) ? kUnknownFastRetryMs : kUnknownSlowRetryMs;
+      if ((loop_now_ms - tr->rec_ms) < retry_ms) {
+        snprintf(rec.status, sizeof(rec.status), "unknown");
+        rec.name[0] = '\0';
+        rec.sim = tr->sim;
+        rec.confirmed = false;
+        if (next_track_count < kMaxTracks) {
+          Track &nt = next_tracks[next_track_count++];
+          for (int k = 0; k < 4; ++k) nt.box[k] = rec.box.size() == 4 ? rec.box[k] : tr->box[k];
+          nt.name[0] = '\0';
+          nt.sim = tr->sim;
+          nt.matched = false;
+          nt.unknown_attempts = tr->unknown_attempts;
+          nt.first_seen_ms = tr->first_seen_ms > 0 ? tr->first_seen_ms : loop_now_ms;
+          nt.last_seen_ms = loop_now_ms;
+          nt.rec_ms = tr->rec_ms;
+        }
+        ++reused_calls;
+        continue;
+      }
     }
 
     if (rec.keypoint.size() != 10 && g_state.mnp && rec.box.size() == 4) {
@@ -774,6 +825,29 @@ int face_detector_detect(dl::image::img_t &img, bool draw_annotations) {
     }
     if (rec.keypoint.size() != 10) {
       snprintf(rec.status, sizeof(rec.status), "no_landmarks");
+      continue;
+    }
+
+    int64_t first_seen = (tr && tr->first_seen_ms > 0) ? tr->first_seen_ms : loop_now_ms;
+    bool pose_ok = is_pose_ready_for_mfn(rec.box, rec.keypoint, img.width, img.height);
+    if (!pose_ok && (loop_now_ms - first_seen) < kPoseWaitMaxMs) {
+      // Pose/Edge gate nhẹ: nhường frame nghiêng/chạm mép để MNP bám tiếp tới frame thẳng hơn (tối đa 250 ms).
+      snprintf(rec.status, sizeof(rec.status), "%s", (tr && tr->rec_ms > 0) ? "unknown" : "low_conf");
+      rec.name[0] = '\0';
+      rec.sim = tr ? tr->sim : 0.0f;
+      rec.confirmed = false;
+      if (next_track_count < kMaxTracks && rec.box.size() == 4) {
+        Track &nt = next_tracks[next_track_count++];
+        for (int k = 0; k < 4; ++k) nt.box[k] = rec.box[k];
+        nt.name[0] = '\0';
+        nt.sim = rec.sim;
+        nt.matched = false;
+        nt.unknown_attempts = tr ? tr->unknown_attempts : 0;
+        nt.first_seen_ms = first_seen;
+        nt.last_seen_ms = loop_now_ms;
+        nt.rec_ms = tr ? tr->rec_ms : 0;
+      }
+      ++reused_calls;
       continue;
     }
 
@@ -798,7 +872,10 @@ int face_detector_detect(dl::image::img_t &img, bool draw_annotations) {
       snprintf(nt.name, sizeof(nt.name), "%s", rec.name);
       nt.sim = rec.sim;
       nt.matched = m.matched;
-      nt.rec_ms = esp_timer_get_time() / 1000;
+      nt.unknown_attempts = m.matched ? 0 : ((tr ? tr->unknown_attempts : 0) + 1);
+      nt.first_seen_ms = first_seen;
+      nt.last_seen_ms = esp_timer_get_time() / 1000;
+      nt.rec_ms = nt.last_seen_ms;
     }
     int64_t ev_now_ms = esp_timer_get_time() / 1000;
     int64_t ev_latency_ms = (esp_timer_get_time() - t_start) / 1000;
@@ -887,6 +964,7 @@ int face_detector_detect_rgb565(uint8_t *rgb565_buf, uint16_t width, uint16_t he
     .height = height,
     .pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565BE,
   };
+  g_state.last_dec_ms = 0;
   return face_detector_detect(img, draw_annotations);
 }
 
