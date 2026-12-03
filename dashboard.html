@@ -874,7 +874,7 @@
         </div>
         <div>
           <div class="brand-title">ESP32-S3 Face Monitor</div>
-          <div class="brand-sub" id="endpointSub">OV3660 ROI · Every-Frame ESPDet 416 + MFN</div>
+          <div class="brand-sub" id="endpointSub">OV3660 ROI · Every-Frame ESPDet 224 + MFN</div>
         </div>
       </div>
 
@@ -902,7 +902,7 @@
         </div>
 
         <div class="stage" id="stage">
-          <img id="streamImg" alt="ESP32-S3 Live Camera Stream" crossorigin="anonymous" />
+          <img id="streamImg" alt="ESP32-S3 Live Camera Stream" />
           <canvas id="overlayCanvas"></canvas>
 
           <div class="stage-hud">
@@ -1228,12 +1228,21 @@
 
       const state = {
         running: false,
+        lastEventSeq: null,
+        statusSynced: false,
         baseHttp: "",
         streamUrl: "",
         liveStreamActive: false,
         streamReconnectTimer: null,
         streamInitTimer: null,
         streamHasFrame: false,
+        streamAbortCtrl: null,
+        streamRunId: 0,
+        streamRendering: false,
+        pendingStreamFrame: null,
+        pendingObjectUrl: null,
+        streamFrameTimes: [],
+        streamLiveFps: 0,
         showOverlay: true,
         pollTimer: null,
         eventTimer: null,
@@ -1492,7 +1501,7 @@
         const rawMode = el.ctrlSnapPreview.value;
         let previewLabel = "HEADLESS";
         if (rawMode === "live") {
-          previewLabel = "LIVE :81";
+          previewLabel = state.streamLiveFps > 0 ? `LIVE :81 · ${state.streamLiveFps.toFixed(1)} FPS` : "LIVE :81";
         } else {
           const snapMs = Number(rawMode) || 0;
           if (snapMs > 0) {
@@ -1501,8 +1510,9 @@
         }
         const detEnabled = data ? Boolean(data.enabled) : el.ctrlFaceDetect.checked;
         const modeLabel = data && data.mode ? ` · <strong>${escapeHtml(String(data.mode).toUpperCase())}</strong>` : "";
+        const detHtml = `DET <strong>${detEnabled ? "ON" : "OFF"}</strong>`;
         el.mFps.textContent = previewLabel;
-        el.hudLeft.innerHTML = `JPEG-ROI <strong>${resLabel}</strong> · <strong>${previewLabel}</strong>${modeLabel} · DET <strong>${detEnabled ? "ON" : "OFF"}</strong>`;
+        el.hudLeft.innerHTML = `JPEG-ROI <strong>${resLabel}</strong> · <strong>${previewLabel}</strong>${modeLabel} · ${detHtml}`;
       }
 
       async function refreshStageCapture() {
@@ -1609,7 +1619,7 @@
       async function refreshEnrolledList() {
         if (!state.baseHttp) return;
         try {
-          const res = await fetchWithTimeout(`${state.baseHttp}/face/list?t=${Date.now()}`, 2500);
+          const res = await fetchWithTimeout(`${state.baseHttp}/face/list?t=${Date.now()}`, 3500);
           if (!res.ok) return;
           const data = await res.json();
           const persons = Array.isArray(data.persons) ? data.persons : [];
@@ -1688,14 +1698,30 @@
         if (!state.running || state.inFlight) return;
         state.inFlight = true;
         try {
-          const res = await fetchWithTimeout(`${state.baseHttp}/face?t=${Date.now()}`, 1800);
+          const res = await fetchWithTimeout(`${state.baseHttp}/face?t=${Date.now()}`, 2800);
           if (res.ok) {
             const data = await res.json();
             if (data.error) return;
             state.lastFaceData = data;
             setStatus("live", "Connected");
+            if (!state.statusSynced) {
+              state.statusSynced = true;
+              syncStatus()
+                .then(() => {
+                  if (!state.liveStreamActive || state.streamHasFrame) showAlert("");
+                })
+                .catch(() => {
+                  state.statusSynced = false;
+                });
+            }
             updateTelemetry(data);
             drawOverlay();
+
+            const evSeq = Number(data.event_seq) || 0;
+            if (evSeq !== state.lastEventSeq) {
+              state.lastEventSeq = evSeq;
+              pollEvents();
+            }
           }
         } catch {
           // Keep polling; transient timeout shouldn't break UI
@@ -1708,11 +1734,12 @@
         if (!state.running || !state.baseHttp || state.eventsInFlight) return;
         state.eventsInFlight = true;
         try {
-          const res = await fetchWithTimeout(`${state.baseHttp}/face/events?t=${Date.now()}`, 1800);
+          const res = await fetchWithTimeout(`${state.baseHttp}/face/events?t=${Date.now()}`, 2800);
           if (!res.ok) return;
           const data = await res.json();
           const events = Array.isArray(data.events) ? data.events : [];
-          el.eventsSeq.textContent = `#${data.seq || 0}`;
+          const seq = Number(data.seq) || 0;
+          el.eventsSeq.textContent = `#${seq}`;
           if (events.length === 0) {
             el.eventsList.innerHTML = `<div class="event-row"><span class="face-box">Waiting for faces...</span></div>`;
             return;
@@ -1738,7 +1765,7 @@
           state.pollTimer = null;
         }
         if (state.running) {
-          const FACE_POLL_MS = 200;
+          const FACE_POLL_MS = 250;
           state.pollTimer = setInterval(pollFaces, FACE_POLL_MS);
           pollFaces();
         }
@@ -1750,7 +1777,6 @@
           state.eventTimer = null;
         }
         if (state.running) {
-          state.eventTimer = setInterval(pollEvents, 500);
           pollEvents();
         }
       }
@@ -1766,14 +1792,81 @@
         }
       }
 
+      const DASH_DASH = new Uint8Array([45, 45]);
+      const CRLF_CRLF = new Uint8Array([13, 10, 13, 10]);
+      const CRLF_DASH_DASH = new Uint8Array([13, 10, 45, 45]);
+      const HEADER_DECODER = new TextDecoder("latin1");
+
+      function indexOfBytes(haystack, needle, from = 0) {
+        const nLen = needle.length;
+        if (nLen === 0) return from;
+        const limit = haystack.length - nLen;
+        for (let i = Math.max(0, from); i <= limit; ++i) {
+          let match = true;
+          for (let j = 0; j < nLen; ++j) {
+            if (haystack[i + j] !== needle[j]) {
+              match = false;
+              break;
+            }
+          }
+          if (match) return i;
+        }
+        return -1;
+      }
+
+      function concatBytes(a, b) {
+        if (!a || a.length === 0) return b;
+        if (!b || b.length === 0) return a;
+        const out = new Uint8Array(a.length + b.length);
+        out.set(a, 0);
+        out.set(b, a.length);
+        return out;
+      }
+
+      function renderStreamFrame(jpegBytes) {
+        if (!state.running || !state.liveStreamActive) return;
+        if (state.streamRendering) {
+          state.pendingStreamFrame = jpegBytes;
+          return;
+        }
+        state.streamRendering = true;
+        const url = URL.createObjectURL(new Blob([jpegBytes], { type: "image/jpeg" }));
+        if (state.pendingObjectUrl) {
+          URL.revokeObjectURL(state.pendingObjectUrl);
+        }
+        state.pendingObjectUrl = url;
+        el.streamImg.src = url;
+        el.streamImg.classList.add("visible");
+        el.stageEmpty.style.display = "none";
+      }
+
       async function stopLivePort81() {
         clearStreamTimers();
+        state.streamRunId += 1;
+        if (state.streamAbortCtrl) {
+          try {
+            state.streamAbortCtrl.abort();
+          } catch {
+            // Ignore abort error
+          }
+          state.streamAbortCtrl = null;
+        }
+        state.streamRendering = false;
+        state.pendingStreamFrame = null;
+        state.streamFrameTimes = [];
+        state.streamLiveFps = 0;
+        if (state.pendingObjectUrl) {
+          URL.revokeObjectURL(state.pendingObjectUrl);
+          state.pendingObjectUrl = null;
+        }
         if (!state.liveStreamActive) return;
         state.liveStreamActive = false;
         state.streamHasFrame = false;
+        el.streamImg.src = "";
         el.streamImg.removeAttribute("src");
         if (state.baseHttp) {
-          await fetchWithTimeout(`${state.baseHttp}/stream/stop`, 800).catch(() => { });
+          await fetchWithTimeout(`${state.baseHttp}/stream/stop?t=${Date.now()}`, 800).catch(() => { });
+          await new Promise((r) => setTimeout(r, 150));
         }
       }
 
@@ -1788,7 +1881,8 @@
             return;
           }
           if (state.baseHttp) {
-            await fetchWithTimeout(`${state.baseHttp}/stream/stop`, 800).catch(() => { });
+            await fetchWithTimeout(`${state.baseHttp}/stream/stop?t=${Date.now()}`, 800).catch(() => { });
+            await new Promise((r) => setTimeout(r, 150));
           }
           if (state.running && el.ctrlSnapPreview.value === "live" && state.streamUrl) {
             startLivePort81();
@@ -1796,24 +1890,149 @@
         }, delayMs);
       }
 
-      function startLivePort81() {
+      async function startLivePort81() {
         if (!state.running || !state.streamUrl) return;
         clearStreamTimers();
+        const runId = ++state.streamRunId;
+        if (state.streamAbortCtrl) {
+          try {
+            state.streamAbortCtrl.abort();
+          } catch {
+            // Ignore abort error
+          }
+        }
+        const abortCtrl = new AbortController();
+        state.streamAbortCtrl = abortCtrl;
         state.liveStreamActive = true;
         state.streamHasFrame = false;
+        state.streamRendering = false;
+        state.pendingStreamFrame = null;
+        state.streamFrameTimes = [];
+        state.streamLiveFps = 0;
+        if (state.pendingObjectUrl) {
+          URL.revokeObjectURL(state.pendingObjectUrl);
+          state.pendingObjectUrl = null;
+        }
         if (state.activeObjectUrl) {
           URL.revokeObjectURL(state.activeObjectUrl);
           state.activeObjectUrl = null;
         }
-        el.streamImg.src = `${state.streamUrl}?t=${Date.now()}`;
-        el.streamImg.classList.add("visible");
-        el.stageEmpty.style.display = "none";
-        state.streamInitTimer = setTimeout(() => {
-          state.streamInitTimer = null;
-          if (state.running && state.liveStreamActive && !state.streamHasFrame) {
-            scheduleStreamReconnect(1000);
+
+        let watchdogTimedOut = false;
+        const resetWatchdog = () => {
+          if (state.streamInitTimer) {
+            clearTimeout(state.streamInitTimer);
           }
-        }, 6000);
+          state.streamInitTimer = setTimeout(() => {
+            state.streamInitTimer = null;
+            if (runId !== state.streamRunId || !state.running || !state.liveStreamActive) return;
+            watchdogTimedOut = true;
+            abortCtrl.abort();
+          }, 6000);
+        };
+        resetWatchdog();
+
+        try {
+          const res = await fetch(`${state.streamUrl}?t=${Date.now()}`, {
+            signal: abortCtrl.signal,
+            cache: "no-store",
+          });
+          if (runId !== state.streamRunId || !state.running || !state.liveStreamActive) return;
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          if (!res.body || typeof res.body.getReader !== "function") {
+            state.streamAbortCtrl = null;
+            el.streamImg.src = `${state.streamUrl}?t=${Date.now()}`;
+            el.streamImg.classList.add("visible");
+            el.stageEmpty.style.display = "none";
+            return;
+          }
+
+          const reader = res.body.getReader();
+          let buf = new Uint8Array(0);
+          while (runId === state.streamRunId && state.running && state.liveStreamActive) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value || value.length === 0) continue;
+            buf = concatBytes(buf, value);
+            if (buf.length > 262144) {
+              buf = value;
+            }
+
+            while (runId === state.streamRunId && state.running && state.liveStreamActive) {
+              const bStart = indexOfBytes(buf, DASH_DASH, 0);
+              if (bStart < 0) {
+                if (buf.length > 2) buf = buf.subarray(buf.length - 2);
+                break;
+              }
+              if (bStart > 0) {
+                buf = buf.subarray(bStart);
+              }
+              const hdrEnd = indexOfBytes(buf, CRLF_CRLF, 0);
+              if (hdrEnd < 0) {
+                if (buf.length > 2048) {
+                  buf = buf.subarray(2);
+                  continue;
+                }
+                break;
+              }
+              const hdrText = HEADER_DECODER.decode(buf.subarray(0, hdrEnd));
+              const bodyStart = hdrEnd + 4;
+              const lenMatch = /Content-Length:\s*(\d+)/i.exec(hdrText);
+              let jpegEnd = -1;
+              let nextStart = -1;
+              if (lenMatch) {
+                const frameLen = parseInt(lenMatch[1], 10);
+                if (!Number.isFinite(frameLen) || frameLen <= 0 || frameLen > 200000) {
+                  buf = buf.subarray(bodyStart);
+                  continue;
+                }
+                if (buf.length < bodyStart + frameLen) {
+                  break;
+                }
+                jpegEnd = bodyStart + frameLen;
+                nextStart = jpegEnd;
+              } else {
+                const nextBoundary = indexOfBytes(buf, CRLF_DASH_DASH, bodyStart);
+                if (nextBoundary < 0) {
+                  break;
+                }
+                jpegEnd = nextBoundary;
+                nextStart = nextBoundary + 2;
+              }
+
+              const frameBytes = buf.slice(bodyStart, jpegEnd);
+              buf = buf.subarray(nextStart);
+              if (frameBytes.length >= 4 && frameBytes[0] === 0xff && frameBytes[1] === 0xd8) {
+                resetWatchdog();
+                renderStreamFrame(frameBytes);
+              }
+            }
+          }
+
+          if (runId === state.streamRunId && state.running && state.liveStreamActive) {
+            throw new Error("stream closed");
+          }
+        } catch (err) {
+          if (runId !== state.streamRunId || !state.running || !state.liveStreamActive) {
+            return;
+          }
+          clearStreamTimers();
+          state.streamHasFrame = false;
+          const reason = watchdogTimedOut
+            ? "timeout 6s"
+            : ((err && err.message) || "stream error");
+          showAlert(`Không nhận được luồng video từ ${state.streamUrl} (${reason}) — đang thử kết nối lại (hoặc chọn 2 FPS Aiming).`);
+          scheduleStreamReconnect(1200);
+        } finally {
+          if (runId === state.streamRunId) {
+            if (state.streamAbortCtrl === abortCtrl) {
+              state.streamAbortCtrl = null;
+            }
+            clearStreamTimers();
+          }
+        }
       }
 
       async function restartSnapPreviewTimer() {
@@ -1844,76 +2063,112 @@
       }
 
       async function syncStatus() {
-        const res = await fetchWithTimeout(`${state.baseHttp}/status`, 3000);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const st = await res.json();
+        const maxAttempts = 3;
+        let lastErr = "timeout";
+        for (let attempt = 1; attempt <= maxAttempts; ++attempt) {
+          if (!state.baseHttp) throw new Error("missing endpoint");
+          try {
+            const res = await fetchWithTimeout(`${state.baseHttp}/status?t=${Date.now()}`, 3500);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const st = await res.json();
 
-        if (st.brightness != null) {
-          el.ctrlBrightness.value = st.brightness;
-          el.valBrightness.textContent = st.brightness;
+            if (st.brightness != null) {
+              el.ctrlBrightness.value = st.brightness;
+              el.valBrightness.textContent = st.brightness;
+            }
+            if (st.contrast != null) {
+              el.ctrlContrast.value = st.contrast;
+              el.valContrast.textContent = st.contrast;
+            }
+            if (st.saturation != null) {
+              el.ctrlSaturation.value = st.saturation;
+              el.valSaturation.textContent = st.saturation;
+            }
+            if (st.vflip != null) el.ctrlVflip.checked = Boolean(st.vflip);
+            if (st.hmirror != null) el.ctrlHmirror.checked = Boolean(st.hmirror);
+            if (st.face_detect != null) el.ctrlFaceDetect.checked = Boolean(st.face_detect);
+            if (st.det_thr != null) {
+              el.ctrlDetThr.value = st.det_thr;
+              el.valDetThr.textContent = `${st.det_thr}%`;
+            }
+            if (st.roi_zoom != null) {
+              el.ctrlRoiZoom.value = String(st.roi_zoom);
+            }
+            if (st.roi_pan != null) {
+              el.ctrlRoiPan.value = st.roi_pan;
+              el.valRoiPan.textContent = st.roi_pan;
+            }
+            if (st.roi_tilt != null) {
+              el.ctrlRoiTilt.value = st.roi_tilt;
+              el.valRoiTilt.textContent = st.roi_tilt;
+            }
+            if (st.rec_enable != null) el.ctrlRecEnable.checked = Boolean(st.rec_enable);
+            if (st.rec_thr != null) {
+              el.ctrlRecThr.value = st.rec_thr;
+              el.valRecThr.textContent = `${st.rec_thr}%`;
+            }
+            refreshEnrolledList();
+            if (st.led_intensity === -1) {
+              el.ledGroup.style.display = "none";
+            } else if (st.led_intensity != null) {
+              el.ledGroup.style.display = "flex";
+              el.ctrlLed.value = st.led_intensity;
+              el.valLed.textContent = st.led_intensity;
+            }
+            state.statusSynced = true;
+            return;
+          } catch (err) {
+            lastErr = err && err.name === "AbortError" ? "timeout 3.5s" : ((err && err.message) || "network error");
+            if (attempt < maxAttempts && state.running) {
+              await new Promise((r) => setTimeout(r, 300));
+            }
+          }
         }
-        if (st.contrast != null) {
-          el.ctrlContrast.value = st.contrast;
-          el.valContrast.textContent = st.contrast;
-        }
-        if (st.saturation != null) {
-          el.ctrlSaturation.value = st.saturation;
-          el.valSaturation.textContent = st.saturation;
-        }
-        if (st.vflip != null) el.ctrlVflip.checked = Boolean(st.vflip);
-        if (st.hmirror != null) el.ctrlHmirror.checked = Boolean(st.hmirror);
-        if (st.face_detect != null) el.ctrlFaceDetect.checked = Boolean(st.face_detect);
-        if (st.det_thr != null) {
-          el.ctrlDetThr.value = st.det_thr;
-          el.valDetThr.textContent = `${st.det_thr}%`;
-        }
-        if (st.roi_zoom != null) {
-          el.ctrlRoiZoom.value = String(st.roi_zoom);
-        }
-        if (st.roi_pan != null) {
-          el.ctrlRoiPan.value = st.roi_pan;
-          el.valRoiPan.textContent = st.roi_pan;
-        }
-        if (st.roi_tilt != null) {
-          el.ctrlRoiTilt.value = st.roi_tilt;
-          el.valRoiTilt.textContent = st.roi_tilt;
-        }
-        if (st.rec_enable != null) el.ctrlRecEnable.checked = Boolean(st.rec_enable);
-        if (st.rec_thr != null) {
-          el.ctrlRecThr.value = st.rec_thr;
-          el.valRecThr.textContent = `${st.rec_thr}%`;
-        }
-        refreshEnrolledList();
-        if (st.led_intensity === -1) {
-          el.ledGroup.style.display = "none";
-        } else if (st.led_intensity != null) {
-          el.ledGroup.style.display = "flex";
-          el.ctrlLed.value = st.led_intensity;
-          el.valLed.textContent = st.led_intensity;
-        }
+        throw new Error(lastErr);
       }
 
-      function sendControl(variable, value, debounceMs = 0, onAfter = null) {
-        if (!state.baseHttp) return;
+      function sendControl(variable, value, debounceMs = 0, onAfter = null, silent = false) {
+        if (!state.baseHttp) return Promise.resolve(false);
         const exec = async () => {
-          try {
-            await fetchWithTimeout(
-              `${state.baseHttp}/control?var=${encodeURIComponent(variable)}&val=${encodeURIComponent(value)}`,
-              2500
-            );
-            if (typeof onAfter === "function") onAfter();
-          } catch {
-            showAlert(`Không gửi được lệnh ${variable}=${value} tới ESP32.`);
+          const maxAttempts = 3;
+          let lastErr = "timeout";
+          for (let attempt = 1; attempt <= maxAttempts; ++attempt) {
+            if (!state.baseHttp) return false;
+            try {
+              const res = await fetchWithTimeout(
+                `${state.baseHttp}/control?var=${encodeURIComponent(variable)}&val=${encodeURIComponent(value)}&t=${Date.now()}`,
+                3500
+              );
+              if (res.ok) {
+                showAlert("");
+                if (typeof onAfter === "function") onAfter();
+                return true;
+              }
+              lastErr = `HTTP ${res.status}`;
+            } catch (err) {
+              lastErr = err && err.name ? `${err.name}: ${err.message || ""}` : "network error";
+            }
+            if (attempt < maxAttempts) {
+              await new Promise((r) => setTimeout(r, 350));
+            }
           }
+          console.warn(`[control] failed ${variable}=${value}:`, lastErr);
+          if (!silent) {
+            showAlert(`Không gửi được lệnh ${variable}=${value} tới ESP32 (${lastErr}).`);
+          }
+          return false;
         };
         if (state.controlTimers.has(variable)) {
           clearTimeout(state.controlTimers.get(variable));
         }
         if (debounceMs > 0) {
-          state.controlTimers.set(variable, setTimeout(exec, debounceMs));
-        } else {
-          exec();
+          return new Promise((resolve) => {
+            state.controlTimers.set(variable, setTimeout(async () => {
+              resolve(await exec());
+            }, debounceMs));
+          });
         }
+        return exec();
       }
 
       async function connectMonitor() {
@@ -1924,6 +2179,7 @@
         }
 
         await disconnectMonitor();
+        state.lastEventSeq = null;
         localStorage.setItem(STORAGE_KEY, parsed.hostOnly);
         state.baseHttp = parsed.baseHttp;
         state.streamUrl = parsed.streamUrl;
@@ -1932,6 +2188,7 @@
         showAlert("");
         setStatus("connecting", "Connecting...");
         state.running = true;
+        state.statusSynced = false;
         el.connectBtn.disabled = true;
         el.stopBtn.disabled = false;
         el.captureBtn.disabled = false;
@@ -1940,12 +2197,16 @@
         try {
           await syncStatus();
           setStatus("live", "Connected");
-        } catch {
-          showAlert(`Không đọc được ${state.baseHttp}/status — kiểm tra IP ESP32, cùng mạng WiFi, hoặc mở bằng HTTP.`);
+        } catch (err) {
+          const detail = err && err.message ? ` (${err.message})` : "";
+          showAlert(`Không đọc được ${state.baseHttp}/status${detail} — kiểm tra IP ESP32, cùng mạng WiFi, hoặc mở bằng HTTP.`);
         }
 
         if (el.ctrlSnapPreview.value !== "live") {
           await refreshStageCapture();
+        } else {
+          await fetchWithTimeout(`${state.baseHttp}/stream/stop?t=${Date.now()}`, 800).catch(() => { });
+          await new Promise((r) => setTimeout(r, 150));
         }
         restartPollTimer();
         restartEventTimer();
@@ -1954,7 +2215,9 @@
 
       function disconnectMonitor() {
         state.running = false;
+        state.statusSynced = false;
         const stopPromise = stopLivePort81();
+        state.lastEventSeq = null;
         if (state.pollTimer) {
           clearInterval(state.pollTimer);
           state.pollTimer = null;
@@ -1969,6 +2232,10 @@
         }
         el.streamImg.removeAttribute("src");
         el.streamImg.classList.remove("visible");
+        if (state.pendingObjectUrl) {
+          URL.revokeObjectURL(state.pendingObjectUrl);
+          state.pendingObjectUrl = null;
+        }
         if (state.activeObjectUrl) {
           URL.revokeObjectURL(state.activeObjectUrl);
           state.activeObjectUrl = null;
@@ -2034,19 +2301,56 @@
       }
 
       el.streamImg.addEventListener("load", () => {
+        if (state.pendingObjectUrl && el.streamImg.src === state.pendingObjectUrl) {
+          if (state.activeObjectUrl) {
+            URL.revokeObjectURL(state.activeObjectUrl);
+          }
+          state.activeObjectUrl = state.pendingObjectUrl;
+          state.pendingObjectUrl = null;
+        }
+        state.streamRendering = false;
         if (!state.running) return;
         if (state.liveStreamActive) {
           state.streamHasFrame = true;
-          clearStreamTimers();
+          if (!state.streamAbortCtrl) {
+            clearStreamTimers();
+          }
+          showAlert("");
+          const now = performance.now();
+          state.streamFrameTimes.push(now);
+          while (state.streamFrameTimes.length > 0 && now - state.streamFrameTimes[0] > 2000) {
+            state.streamFrameTimes.shift();
+          }
+          if (state.streamFrameTimes.length >= 2) {
+            const spanSec = (now - state.streamFrameTimes[0]) / 1000;
+            state.streamLiveFps = (state.streamFrameTimes.length - 1) / Math.max(0.1, spanSec);
+          }
+          if (state.pendingStreamFrame) {
+            const nextFrame = state.pendingStreamFrame;
+            state.pendingStreamFrame = null;
+            renderStreamFrame(nextFrame);
+          }
         }
         updateHudLeft();
         drawOverlay();
       });
 
       el.streamImg.addEventListener("error", () => {
+        if (state.pendingObjectUrl) {
+          URL.revokeObjectURL(state.pendingObjectUrl);
+          state.pendingObjectUrl = null;
+        }
+        state.streamRendering = false;
         if (!state.running || !state.liveStreamActive) return;
-        state.streamHasFrame = false;
-        scheduleStreamReconnect(1000);
+        if (state.pendingStreamFrame) {
+          const nextFrame = state.pendingStreamFrame;
+          state.pendingStreamFrame = null;
+          renderStreamFrame(nextFrame);
+        }
+        if (!state.streamAbortCtrl) {
+          state.streamHasFrame = false;
+          scheduleStreamReconnect(1800);
+        }
       });
 
       // Buttons
@@ -2063,6 +2367,7 @@
         if (!state.baseHttp) return;
         try {
           await fetchWithTimeout(`${state.baseHttp}/face/events/clear`, 2000);
+          state.lastEventSeq = 0;
           pollEvents();
         } catch {
           // Ignore transient error
@@ -2084,6 +2389,7 @@
       // Control bindings
       el.ctrlFaceDetect.addEventListener("change", () => {
         sendControl("face_detect", el.ctrlFaceDetect.checked ? 1 : 0);
+        updateHudLeft();
       });
 
       el.ctrlOverlay.addEventListener("change", () => {
@@ -2218,6 +2524,14 @@
           el.fullscreenBtn.click();
         }
       });
+
+      const stopStreamOnUnload = () => {
+        if (state.liveStreamActive && state.baseHttp) {
+          navigator.sendBeacon?.(`${state.baseHttp}/stream/stop?t=${Date.now()}`);
+        }
+      };
+      window.addEventListener("pagehide", stopStreamOnUnload);
+      window.addEventListener("beforeunload", stopStreamOnUnload);
 
       // Init host from URL ?host= or localStorage
       const params = new URLSearchParams(window.location.search);

@@ -23,6 +23,7 @@
 #include "camera_index.h"
 #include "board_config.h"
 #include "face_detector.h"
+#include "telegram_notify.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -57,11 +58,27 @@ static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %
 httpd_handle_t stream_httpd = NULL;
 httpd_handle_t camera_httpd = NULL;
 
-static int8_t detection_enabled = 1;
+static std::atomic<int8_t> detection_enabled{1};
+static std::atomic<int64_t> g_detect_pause_until_ms{0};
 static int g_roi_zoom = 3;
 static int g_roi_pan = 0;
 static int g_roi_tilt = 0;
 static char g_http_json_buf[2048];
+
+static bool is_detection_active() {
+  if (detection_enabled.load() == 0) {
+    return false;
+  }
+  int64_t until_ms = g_detect_pause_until_ms.load();
+  if (until_ms > 0) {
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (now_ms < until_ms) {
+      return false;
+    }
+    g_detect_pause_until_ms.store(0);
+  }
+  return true;
+}
 
 namespace {
 
@@ -111,12 +128,15 @@ void push_latest_jpg(const uint8_t *buf, size_t len) {
   if (!buf || len == 0 || len > kMaxSharedJpgBytes || !g_latest_jpg_buf || !g_latest_jpg_mutex) {
     return;
   }
+  int64_t now_ms = esp_timer_get_time() / 1000;
   if (xSemaphoreTake(g_latest_jpg_mutex, 0) != pdTRUE) {
     return;
   }
-  memcpy(g_latest_jpg_buf, buf, len);
-  g_latest_jpg_len = len;
-  g_last_stream_push_ms.store(esp_timer_get_time() / 1000);
+  if (g_latest_jpg_len == 0 || (now_ms - g_last_stream_push_ms.load()) >= 120) {
+    memcpy(g_latest_jpg_buf, buf, len);
+    g_latest_jpg_len = len;
+    g_last_stream_push_ms.store(now_ms);
+  }
   xSemaphoreGive(g_latest_jpg_mutex);
 }
 
@@ -139,7 +159,7 @@ void face_detect_task(void *arg) {
   vTaskDelay(pdMS_TO_TICKS(150));
 
   while (true) {
-    if (!detection_enabled && !face_detector_has_pending_enroll()) {
+    if (!is_detection_active() && !face_detector_has_pending_enroll()) {
       vTaskDelay(pdMS_TO_TICKS(150));
       continue;
     }
@@ -385,7 +405,7 @@ static esp_err_t capture_handler(httpd_req_t *req) {
       locked_fb_return(fb);
       fb = NULL;
 
-      if (detection_enabled) {
+      if (detection_enabled.load()) {
         face_detector_detect_rgb565(raw_copy, w, h, true);
       }
       uint8_t *jpg_buf = NULL;
@@ -423,7 +443,7 @@ static esp_err_t capture_handler(httpd_req_t *req) {
 
       uint8_t *annotated_buf = NULL;
       size_t annotated_len = 0;
-      if (detection_enabled) {
+      if (detection_enabled.load()) {
         face_detector_detect_jpeg(raw_copy, raw_len, true, &annotated_buf, &annotated_len);
       }
       if (annotated_buf && annotated_len > 0) {
@@ -465,9 +485,12 @@ static esp_err_t stream_handler(httpd_req_t *req) {
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
-  uint8_t *stream_jpg_buf = static_cast<uint8_t *>(heap_caps_malloc(kMaxSharedJpgBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!stream_jpg_buf) {
-    stream_jpg_buf = static_cast<uint8_t *>(malloc(kMaxSharedJpgBytes));
+  constexpr size_t kStreamHdrReserve = 256;
+  uint8_t *stream_frame_buf = static_cast<uint8_t *>(
+    heap_caps_malloc(kMaxSharedJpgBytes + kStreamHdrReserve, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+  );
+  if (!stream_frame_buf) {
+    stream_frame_buf = static_cast<uint8_t *>(malloc(kMaxSharedJpgBytes + kStreamHdrReserve));
   }
 
   camera_fb_t *fb = NULL;
@@ -481,8 +504,9 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   res = httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
   if (res == ESP_OK) {
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-    httpd_resp_set_hdr(req, "X-Framerate", "60");
+    httpd_resp_set_hdr(req, "X-Framerate", "15");
   }
 
 #if defined(LED_GPIO_NUM)
@@ -496,6 +520,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
     _jpg_buf = NULL;
     _jpg_buf_len = 0;
     conv_buf = NULL;
+    bool sent_single_chunk = false;
 
     fb = locked_fb_get();
     if (!fb) {
@@ -521,15 +546,32 @@ static esp_err_t stream_handler(httpd_req_t *req) {
     _timestamp.tv_usec = fb->timestamp.tv_usec;
 
     if (fb->format == PIXFORMAT_JPEG) {
-      if (detection_enabled || face_detector_has_pending_enroll()) {
+      if (is_detection_active() || face_detector_has_pending_enroll()) {
         push_latest_jpg(fb->buf, fb->len);
       }
-      if (stream_jpg_buf && fb->len > 0 && fb->len <= kMaxSharedJpgBytes) {
-        memcpy(stream_jpg_buf, fb->buf, fb->len);
-        _jpg_buf = stream_jpg_buf;
-        _jpg_buf_len = fb->len;
-        locked_fb_return(fb);
-        fb = NULL;
+      if (stream_frame_buf && fb->len > 0 && fb->len <= kMaxSharedJpgBytes) {
+        size_t blen = strlen(_STREAM_BOUNDARY);
+        int hlen_i = snprintf(
+          reinterpret_cast<char *>(stream_frame_buf + blen),
+          kStreamHdrReserve - blen,
+          _STREAM_PART,
+          static_cast<unsigned>(fb->len),
+          static_cast<int>(_timestamp.tv_sec),
+          static_cast<int>(_timestamp.tv_usec)
+        );
+        if (hlen_i > 0 && blen + static_cast<size_t>(hlen_i) < kStreamHdrReserve) {
+          size_t hdr_len = blen + static_cast<size_t>(hlen_i);
+          size_t total_len = hdr_len + fb->len;
+          memcpy(stream_frame_buf, _STREAM_BOUNDARY, blen);
+          memcpy(stream_frame_buf + hdr_len, fb->buf, fb->len);
+          locked_fb_return(fb);
+          fb = NULL;
+          res = httpd_resp_send_chunk(req, reinterpret_cast<const char *>(stream_frame_buf), total_len);
+          sent_single_chunk = true;
+        } else {
+          _jpg_buf = fb->buf;
+          _jpg_buf_len = fb->len;
+        }
       } else {
         _jpg_buf = fb->buf;
         _jpg_buf_len = fb->len;
@@ -549,15 +591,22 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       }
     }
 
-    if (res == ESP_OK) {
+    if (res == ESP_OK && !sent_single_chunk) {
       res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
-    }
-    if (res == ESP_OK) {
-      size_t hlen = snprintf(part_buf, sizeof(part_buf), _STREAM_PART, _jpg_buf_len, _timestamp.tv_sec, _timestamp.tv_usec);
-      res = httpd_resp_send_chunk(req, part_buf, hlen);
-    }
-    if (res == ESP_OK) {
-      res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
+      if (res == ESP_OK) {
+        size_t hlen = snprintf(
+          part_buf,
+          sizeof(part_buf),
+          _STREAM_PART,
+          static_cast<unsigned>(_jpg_buf_len),
+          static_cast<int>(_timestamp.tv_sec),
+          static_cast<int>(_timestamp.tv_usec)
+        );
+        res = httpd_resp_send_chunk(req, part_buf, hlen);
+      }
+      if (res == ESP_OK) {
+        res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
+      }
     }
 
     if (fb) {
@@ -569,11 +618,14 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       conv_buf = NULL;
     }
     _jpg_buf = NULL;
-    vTaskDelay(pdMS_TO_TICKS(15));
+    vTaskDelay(pdMS_TO_TICKS(45));
   }
 
-  if (stream_jpg_buf) {
-    free(stream_jpg_buf);
+  if (res == ESP_OK) {
+    httpd_resp_send_chunk(req, NULL, 0);
+  }
+  if (stream_frame_buf) {
+    free(stream_frame_buf);
   }
   if (my_gen == g_stream_gen.load()) {
     g_stream_active.store(false);
@@ -584,7 +636,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   }
 
   Serial.printf("[stream] Client disconnected (gen=%u, res=0x%x)\n", (unsigned)my_gen, (unsigned)res);
-  return res;
+  return ESP_FAIL;
 }
 
 static esp_err_t parse_get(httpd_req_t *req, char **obuf) {
@@ -679,7 +731,13 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
   } else if (!strcmp(variable, "ae_level")) {
     res = s->set_ae_level(s, val);
   } else if (!strcmp(variable, "face_detect")) {
-    detection_enabled = val ? 1 : 0;
+    detection_enabled.store(val ? 1 : 0);
+    g_detect_pause_until_ms.store(0);
+  } else if (!strcmp(variable, "detect_pause_ms")) {
+    int clamped = std::max(0, std::min(120000, val));
+    g_detect_pause_until_ms.store(clamped > 0 ? (esp_timer_get_time() / 1000 + clamped) : 0);
+  } else if (!strcmp(variable, "tg_test")) {
+    res = telegram_notify_send_test() ? 0 : -1;
   } else if (!strcmp(variable, "det_thr")) {
     face_detector_set_threshold(static_cast<float>(val) / 100.0f);
   } else if (!strcmp(variable, "rec_enable")) {
@@ -706,12 +764,17 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
     res = -1;
   }
 
+  Serial.printf("[cmd] %s=%d (res=%d)\n", variable, val, res);
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
   if (res < 0) {
     return httpd_resp_send_500(req);
   }
 
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-  return httpd_resp_send(req, NULL, 0);
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, "{\"ok\":true}", 11);
 }
 
 static void append_fmt(char *&p, char *end, const char *fmt, ...) {
@@ -760,7 +823,7 @@ static esp_err_t status_handler(httpd_req_t *req) {
   append_fmt(p, end, "\"vflip\":%u,", s->status.vflip);
   append_fmt(p, end, "\"dcw\":%u,", s->status.dcw);
   append_fmt(p, end, "\"colorbar\":%u,", s->status.colorbar);
-  append_fmt(p, end, "\"face_detect\":%d,", detection_enabled);
+  append_fmt(p, end, "\"face_detect\":%d,", static_cast<int>(detection_enabled.load()));
   append_fmt(p, end, "\"det_thr\":%d,", face_detector_get_threshold_pct());
   append_fmt(p, end, "\"rec_enable\":%d,", face_detector_get_rec_enabled() ? 1 : 0);
   append_fmt(p, end, "\"rec_thr\":%d,", face_detector_get_rec_threshold_pct());
@@ -777,6 +840,8 @@ static esp_err_t status_handler(httpd_req_t *req) {
   *p = 0;
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, g_http_json_buf, p - g_http_json_buf);
 }
 
@@ -986,11 +1051,13 @@ static void url_decode_in_place(char *s) {
 static esp_err_t send_json_response(httpd_req_t *req, const char *json) {
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, json, strlen(json));
 }
 
 static esp_err_t face_handler(httpd_req_t *req) {
-  face_detector_get_json(g_http_json_buf, sizeof(g_http_json_buf), detection_enabled != 0);
+  face_detector_get_json(g_http_json_buf, sizeof(g_http_json_buf), is_detection_active());
   return send_json_response(req, g_http_json_buf);
 }
 
@@ -1061,6 +1128,7 @@ void startCameraServer() {
   config.max_open_sockets = 4;
   config.stack_size = 5120;
   config.core_id = 1;
+  config.task_priority = tskIDLE_PRIORITY + 6;
   config.lru_purge_enable = true;
   config.send_wait_timeout = 5;
   config.recv_wait_timeout = 5;
@@ -1072,7 +1140,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1085,7 +1153,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1098,7 +1166,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1111,7 +1179,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1137,7 +1205,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1150,7 +1218,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1163,7 +1231,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1176,7 +1244,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1189,7 +1257,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1202,7 +1270,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1215,7 +1283,7 @@ void startCameraServer() {
     .user_ctx = NULL
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     ,
-    .is_websocket = true,
+    .is_websocket = false,
     .handle_ws_control_frames = false,
     .supported_subprotocol = NULL
 #endif
@@ -1344,11 +1412,12 @@ void startCameraServer() {
   config.server_port += 1;
   config.ctrl_port += 1;
   config.max_uri_handlers = 2;
-  config.max_open_sockets = 3;
+  config.max_open_sockets = 2;
   config.stack_size = 5120;
   config.core_id = 1;
+  config.task_priority = tskIDLE_PRIORITY + 5;
   config.lru_purge_enable = true;
-  config.send_wait_timeout = 5;
+  config.send_wait_timeout = 4;
   config.recv_wait_timeout = 5;
   log_i("Starting stream server on port: '%u'", config.server_port);
   esp_err_t stream_srv_err = httpd_start(&stream_httpd, &config);

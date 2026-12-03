@@ -1,5 +1,6 @@
 #include "face_detector.h"
 #include "face_recognizer.h"
+#include "telegram_notify.h"
 
 #include <Arduino.h>
 #include <algorithm>
@@ -25,13 +26,13 @@
 #include "dl_image_preprocessor.hpp"
 #include "dl_model_base.hpp"
 
-#include "espdet_pico_416_416_face_model.h"
+#include "espdet_pico_224_224_face_model.h"
 #include "human_face_detect_mnp_model.h"
 
 static const char *TAG = "face_detector";
 
 namespace {
-constexpr int kModelInputSize = 416;
+constexpr int kModelInputSize = 224;
 constexpr float kDefaultScoreThr = 0.40f;
 constexpr float kDefaultNmsThr = 0.70f;
 constexpr float kMnpLandmarkThr = 0.25f;
@@ -296,6 +297,7 @@ void record_and_log_event(const FaceRecord &r, int64_t now_ms, int64_t latency_m
     ev.box[2],
     ev.box[3]
   );
+  telegram_notify_face_event(ev.status, ev.name, ev.sim);
 }
 
 bool process_pending_enroll(const dl::image::img_t &img, const std::list<dl::detect::result_t> &faces) {
@@ -396,7 +398,7 @@ bool face_detector_init() {
   heap_caps_malloc_extmem_enable(0);
 #endif
   if (!g_state.detector) {
-    g_state.detector = new ESPDetStage(espdet_pico_416_416_face_espdl, g_state.score_thr, kDefaultNmsThr);
+    g_state.detector = new ESPDetStage(espdet_pico_224_224_face_espdl, g_state.score_thr, kDefaultNmsThr);
   }
   if (!g_state.mnp) {
     g_state.mnp = new MNPStage(human_face_detect_mnp_espdl, kMnpLandmarkThr, kMnpNmsThr);
@@ -409,7 +411,7 @@ bool face_detector_init() {
   bool rec_ok = face_recognizer_init();
   ESP_LOGI(
     TAG,
-    "ESPDet 416 + MNP + MFN_S8_V1 every-frame mode initialized (det_thr=%.2f, rec_ok=%d)",
+    "ESPDet 224 + MNP + MFN_S8_V1 every-frame mode initialized (det_thr=%.2f, rec_ok=%d)",
     g_state.score_thr,
     rec_ok ? 1 : 0
   );
@@ -513,7 +515,7 @@ bool face_detector_clear_enrolled() {
 }
 
 int face_detector_get_recommended_delay_ms() {
-  return 10;
+  return 60;
 }
 
 int face_detector_detect(dl::image::img_t &img, bool draw_annotations) {
@@ -713,13 +715,13 @@ int face_detector_get_json(char *buf, size_t buf_size, bool enabled) {
     return 0;
   }
   bool rec_on = g_state.rec_enabled;
-  const char *model_name = rec_on ? "espdet_pico_416_mnp_mfn" : "espdet_pico_416_mnp";
+  const char *model_name = rec_on ? "espdet_pico_224_mnp_mfn" : "espdet_pico_224_mnp";
 
   if (!g_state.result_lock) {
     return snprintf(
       buf,
       buf_size,
-      "{\"enabled\":%s,\"model\":\"%s\",\"mode\":\"init\",\"rec_enabled\":%s,\"rec_thr_pct\":%d,\"event_seq\":0,\"enrolled_samples\":0,\"threshold_pct\":%d,\"count\":0,\"faces\":[]}",
+      "{\"enabled\":%s,\"model\":\"%s\",\"mode\":\"init\",\"rec_enabled\":%s,\"rec_thr_pct\":%d,\"event_seq\":0,\"enrolled_samples\":0,\"threshold_pct\":%d,\"count\":0,\"faces\":[],\"last_event\":null}",
       enabled ? "true" : "false",
       model_name,
       rec_on ? "true" : "false",
@@ -786,7 +788,29 @@ int face_detector_get_json(char *buf, size_t buf_size, bool enabled) {
     }
     n += snprintf(buf + n, buf_size - n, "]}");
   }
-  if (n > 0 && static_cast<size_t>(n) < buf_size) {
+  if (n > 0 && static_cast<size_t>(n) + 180 < buf_size) {
+    if (!g_state.events.empty()) {
+      const FaceEventRecord &ev = g_state.events.back();
+      n += snprintf(
+        buf + n,
+        buf_size - n,
+        "],\"last_event\":{\"seq\":%u,\"ts_ms\":%lld,\"status\":\"%s\",\"name\":\"%s\",\"sim\":%.3f,\"det\":%.3f,\"latency_ms\":%lld,\"box\":[%d,%d,%d,%d]}}",
+        static_cast<unsigned>(ev.seq),
+        static_cast<long long>(ev.ts_ms),
+        ev.status,
+        ev.name,
+        ev.sim,
+        ev.det_score,
+        static_cast<long long>(ev.latency_ms),
+        ev.box[0],
+        ev.box[1],
+        ev.box[2],
+        ev.box[3]
+      );
+    } else {
+      n += snprintf(buf + n, buf_size - n, "],\"last_event\":null}");
+    }
+  } else if (n > 0 && static_cast<size_t>(n) + 4 < buf_size) {
     n += snprintf(buf + n, buf_size - n, "]}");
   } else {
     buf[buf_size - 1] = '\0';

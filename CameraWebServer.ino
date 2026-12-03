@@ -8,12 +8,13 @@
 // Select camera model in board_config.h
 // ===========================
 #include "board_config.h"
+#include "telegram_notify.h"
 
 // ===========================
 // Enter your WiFi credentials
 // ===========================
-const char *ssid = "Quanggg";
-const char *password = "Quang12345";
+const char *ssid = "AM-PGD";
+const char *password = "AMgd@2023";
 
 void startCameraServer();
 void setupLedFlash();
@@ -45,12 +46,12 @@ void setup() {
   config.pin_sccb_scl = SIOC_GPIO_NUM;
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
-  config.xclk_freq_hz = 16000000;
+  config.xclk_freq_hz = 12000000;
   config.frame_size = FRAMESIZE_QVGA;
-  config.pixel_format = PIXFORMAT_JPEG;  // Hardware JPEG + OV3660 3.2x crop (~15-25 FPS)
+  config.pixel_format = PIXFORMAT_JPEG;  // Hardware JPEG + OV3660 3.2x crop (~15 FPS smooth)
   config.grab_mode = CAMERA_GRAB_LATEST;
   config.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
-  config.jpeg_quality = 12;
+  config.jpeg_quality = 14;
   config.fb_count = psramFound() ? 3 : 1;
 
 #if defined(CAMERA_MODEL_ESP_EYE)
@@ -108,12 +109,13 @@ void setup() {
   bool det_ok = face_detector_init();
   Serial.printf("[ai] face_detector_init -> %s\n", det_ok ? "OK" : "FAILED");
   set_ai_pipeline_ready(det_ok);
+  telegram_notify_init();
   Serial.printf("Free internal heap: %u B (largest=%u B), Free PSRAM: %u B\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                 (unsigned)ESP.getFreePsram());
 
-  Serial.println("JPEG-ROI Every-Frame mode (OV3660 ROI 3.2x 320x240 + ESPDet 416 + MNP + MFN_S8_V1)");
+  Serial.println("JPEG-ROI Every-Frame mode (OV3660 ROI 3.2x 320x240 + ESPDet 224 + MNP + MFN_S8_V1)");
   Serial.print("Control/Events API: 'http://");
   Serial.print(WiFi.localIP());
   Serial.println("'");

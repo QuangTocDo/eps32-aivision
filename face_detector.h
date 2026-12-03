@@ -5,7 +5,7 @@
 #include "dl_image_define.hpp"
 
 /**
- * @brief Initialize the on-device ESPDet 416x416 + MNP + MFN_S8_V1 pipeline (models in Flash rodata).
+ * @brief Initialize the on-device ESPDet 224x224 + MNP + MFN_S8_V1 pipeline (models in Flash rodata).
  * @return true on success, false if PSRAM/model initialization failed.
  */
 bool face_detector_init();
